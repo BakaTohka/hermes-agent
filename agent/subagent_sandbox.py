@@ -35,6 +35,22 @@ context check runs on every terminal call.
 
 Off-switch: ``hermes config set delegation.subagent_user ''`` (empty/absent
 value) or removing the user disables wrapping; commands then run as before.
+
+Two tracks (patch F, 2026-12-24): a delegate_task task may carry ``sandbox`` =
+``"docker"`` | ``"local"`` (tools/delegate_task_tool.py); unset uses
+``delegation.default_sandbox`` (default ``"docker"``).
+
+- ``docker`` (default): the command runs via ``docker exec`` in the persistent unprivileged
+  container ``hermes-sandbox`` (agent/subagent_sandbox_docker.py): only
+  ``$HERMES_HOME/sandbox-workspace`` is mounted (as ``/workspace``); ``/root/.hermes``, the host
+  keys and the docker socket are not visible. When the container is unusable, an EXPLICIT
+  ``sandbox="docker"`` is refused (exit 125, fail closed) and the DEFAULT falls back to the
+  ``subagent_user`` track below (unchanged pre-patch behaviour when that is not configured).
+- ``local``: host execution with the gateway's own privileges, no wrapping at all. For tasks
+  that need the host (Hermes config, backups, host operations); never for untrusted code.
+
+The track is bound to the child at spawn (``child._delegate_sandbox``) and re-entered for
+every child turn (``child_sandbox_scope``); outside a delegated child nothing is wrapped.
 """
 
 from __future__ import annotations
@@ -44,12 +60,24 @@ import os
 import pwd
 import shlex
 import time
-from typing import Any, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger("agent.subagent_sandbox")
 
+SANDBOX_DOCKER = "docker"
+SANDBOX_LOCAL = "local"
+SANDBOX_MODES = (SANDBOX_DOCKER, SANDBOX_LOCAL)
+_USER_TRACK = "user"  # internal: the setpriv/runuser track below (the docker fallback)
+_REFUSED = "refused"  # internal sentinel: an explicit docker track that cannot run
+
 _CACHE_TTL_SECS = 30.0
 _WARNED: set[str] = set()
+
+# The track of the delegate_task child whose turn is running (None: no child, or a child spawned
+# before this patch). Same ContextVar discipline as delegation_context._DELEGATED_CHILD_CONTEXT.
+_MODE: ContextVar[Optional[str]] = ContextVar("hermes_subagent_sandbox_mode", default=None)
 
 _cache: tuple[float, Optional[dict[str, Any]]] = (0.0, None)
 
@@ -149,6 +177,70 @@ def active() -> bool:
     return _in_child_context() and _resolve() is not None
 
 
+def normalize_sandbox(value: Any) -> Optional[str]:
+    """``"docker"`` / ``"local"`` (case- and blank-insensitive), None for absent/empty; ValueError otherwise."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if text not in SANDBOX_MODES:
+        raise ValueError(f"sandbox must be one of {list(SANDBOX_MODES)}, got {value!r}")
+    return text
+
+
+def _config_default() -> str:
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        return normalize_sandbox((load_config_readonly().get("delegation") or {}).get("default_sandbox")) or SANDBOX_DOCKER
+    except Exception:
+        _warn_once("default", "subagent_sandbox: delegation.default_sandbox unreadable; using 'docker'.")
+        return SANDBOX_DOCKER
+
+
+def child_mode(task_sandbox: Any = None) -> str:
+    """Track a child is launched with: its task's ``sandbox``, else ``delegation.default_sandbox``."""
+    try:
+        return normalize_sandbox(task_sandbox) or _config_default()
+    except ValueError:
+        _warn_once("task_sandbox", "subagent_sandbox: ignoring invalid task sandbox %r.", task_sandbox)
+        return _config_default()
+
+
+@contextmanager
+def sandbox_scope(mode: Optional[str]) -> Iterator[None]:
+    """Bind *mode* as the running child's track for the duration of its turn."""
+    token: Token[Optional[str]] = _MODE.set(mode)
+    try:
+        yield
+    finally:
+        _MODE.reset(token)
+
+
+def child_sandbox_scope(child: Any) -> Any:
+    """``sandbox_scope`` for a built child (no-op for children without a bound track)."""
+    return sandbox_scope(getattr(child, "_delegate_sandbox", None))
+
+
+def effective_mode() -> Optional[str]:
+    """``None`` = run as-is; ``docker``; ``local``; ``user`` = the setpriv/runuser track below."""
+    if not _in_child_context():
+        return None
+    task_mode = _MODE.get()
+    mode = task_mode or _config_default()
+    if mode == SANDBOX_LOCAL:
+        return SANDBOX_LOCAL
+    from agent import subagent_sandbox_docker
+
+    if subagent_sandbox_docker.available():
+        return SANDBOX_DOCKER
+    if task_mode == SANDBOX_DOCKER:  # explicit request: fail closed, never silently run elsewhere
+        return _REFUSED
+    if _resolve() is None:  # no docker track and no subagent_user: the pre-patch behaviour
+        return None
+    _warn_once("docker_fallback", "subagent_sandbox: sandbox container unavailable; using the subagent_user track.")
+    return _USER_TRACK
+
+
 # --- reachability of the requested cwd for the sandbox user ---
 
 def _component_ok(st: os.stat_result, uid: int, gid: int, need: int) -> bool:
@@ -190,16 +282,29 @@ def _sandbox_tmpdir(sb: dict[str, Any]) -> str:
         return "/tmp"
 
 
-def wrap_terminal_command(command: str, cwd: str = "") -> str:
+def wrap_terminal_command(command: str, cwd: str = "", workdir: Optional[str] = None) -> str:
     """Rewrite *command* to execute as the sandbox user when the sandbox is active.
 
     Returns *command* unchanged otherwise (main sessions, cron, control-plane
-    ``_host_local`` calls, and every context where the gate conditions fail).
-    The result is a single valid shell command line: the caller embeds it in the
-    backend's wrapper exactly as it would the raw command.
+    ``_host_local`` calls, the ``local`` track, and every context where the gate conditions
+    fail). The result is a single valid shell command line: the caller embeds it in the
+    backend's wrapper exactly as it would the raw command. ``workdir`` (an explicit per-call
+    working directory) is what the docker track maps into the container, else ``cwd``; the
+    subagent_user track inherits it from the backend's own ``cd`` like any host command.
     """
+    mode = effective_mode()
+    if mode is None or mode == SANDBOX_LOCAL:
+        return command
+    if mode == _REFUSED:
+        from agent.subagent_sandbox_docker import refuse_command
+
+        return refuse_command("the sandbox container is not available; report back so the parent fixes it.")
+    if mode == SANDBOX_DOCKER:
+        from agent import subagent_sandbox_docker
+
+        return subagent_sandbox_docker.wrap(command, workdir or cwd)
     sb = _resolve()
-    if sb is None or not _in_child_context():
+    if sb is None:
         return command
     q = shlex.quote
     unset_prefix = ("unset NYLAS_API_KEY TOHKA_MCP_TOKEN MCP_TOHKA_SAMA_API_KEY "

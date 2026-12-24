@@ -176,6 +176,7 @@ _NESTED_CHILDREN_NOTE = (
 
 def _build_child_system_prompt(
     *, workspace_path: Optional[str] = None, role: str = "leaf", max_spawn_depth: int = 2, child_depth: int = 1,
+    sandbox: Optional[str] = None,
 ) -> str:
     """Focused system prompt for a child agent. role='orchestrator' appends a delegation-capability block (modeled on
     OpenClaw's buildSubagentSystemPrompt); its depth note is literal truth grounded in the passed config so the LLM
@@ -210,7 +211,7 @@ def _build_child_system_prompt(
     # Best-effort and identical for every sibling: a missing file leaves the stock prompt.
     try:
         from agent.subagent_prompt import child_prompt_addendum
-        _subagent_addendum = child_prompt_addendum()
+        _subagent_addendum = child_prompt_addendum(sandbox=sandbox)  # subagent-sandbox-docker: per-track env facts
     except Exception:
         _subagent_addendum = ""
     if _subagent_addendum:

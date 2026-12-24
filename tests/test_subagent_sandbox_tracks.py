@@ -1,0 +1,316 @@
+"""delegate_task terminal sandbox tracks (site-local patch F, agent/subagent_sandbox*.py).
+
+Pure-stdlib unittest so it also runs outside pytest: ``python3 tests/test_subagent_sandbox_tracks.py``.
+No Docker needed: the container is a fake ``docker`` script on PATH.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if sys.path[0] != str(PROJECT_ROOT):  # the repo's `agent` package must win over any site-packages one
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from types import SimpleNamespace
+
+HOME = "/tmp/hermes-home"  # a fake HERMES_HOME; nothing here has to exist
+WORKSPACE = os.path.join(HOME, "sandbox-workspace")
+
+
+def _container_json(*, user="sandbox", privileged=False, mounts=None, running=True):
+    return json.dumps([{
+        "State": {"Running": running},
+        "Config": {"User": user},
+        "HostConfig": {"Privileged": privileged},
+        "Mounts": mounts if mounts is not None else [
+            {"Source": WORKSPACE, "Destination": "/workspace", "Type": "bind"}],
+    }])
+
+
+class _SandboxCase(unittest.TestCase):
+    def setUp(self):
+        import logging
+
+        import agent.subagent_sandbox as sb
+        import agent.subagent_sandbox_docker as dk
+        logging.disable(logging.CRITICAL)  # the refusal paths under test log warn-once lines
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.sb, self.dk = sb, dk
+        self._saved = {
+            name: getattr(sb, name) for name in ("_config_default", "_config_user", "_resolve")
+        }
+        sb._WARNED.clear()
+        dk._WARNED.clear()
+        self._mode_token = None
+        self._child_token = None
+        # This test process may itself be a delegated child (env marker): scrub it so "main session"
+        # cases really are main-session cases.
+        import agent.delegation_context as dc
+        self._marker = os.environ.pop(dc.DELEGATED_CHILD_ENV_MARKER, None)
+
+    def tearDown(self):
+        sb, dk = self.sb, self.dk
+        for name, value in self._saved.items():
+            setattr(sb, name, value)
+        dk._cache = (0.0, None)
+        sb._cache = (0.0, None)
+        import agent.delegation_context as dc
+
+        if self._child_token is not None:
+            dc._DELEGATED_CHILD_CONTEXT.reset(self._child_token)
+        if self._marker is not None:
+            os.environ[dc.DELEGATED_CHILD_ENV_MARKER] = self._marker
+
+    # -- helpers ---------------------------------------------------------------
+    @staticmethod
+    def _container_command(host_line: str) -> str:
+        """The command the container's shell receives, recovered by parsing the wrapped host line."""
+        host = shlex.split(host_line)
+        script = host[host.index("-c") + 1]  # `docker exec ... bash -c <script>`
+        first = shlex.split(script.split("\n")[0])  # `setsid bash -c '<command>' & __hermes_p=$!`
+        return first[first.index("-c") + 1]
+
+    def as_child(self, mode=...):
+        import agent.delegation_context as dc
+        self._child_token = dc._DELEGATED_CHILD_CONTEXT.set(True)
+        if mode is not ...:
+            self._mode_token = self.sb._MODE.set(mode)
+            self.addCleanup(self.sb._MODE.reset, self._mode_token)
+
+    def docker(self, available: bool):
+        import time
+        info = {"docker": "/usr/bin/docker", "container": "hermes-sandbox", "workspace": WORKSPACE, "env_file": None}
+        self.dk._cache = (time.monotonic(), info if available else None)  # a fresh cache entry: no real `docker inspect`
+
+    def user_track(self, configured: bool):
+        self.sb._resolve = lambda: {"user": "hermes-sub", "uid": 1001, "gid": 1001, "home": "/home/hermes-sub",
+                                    "shell": "/bin/bash", "setpriv": "/usr/bin/setpriv", "runuser": None} if configured else None
+
+
+class NormalizeTest(_SandboxCase):
+    def test_values(self):
+        n = self.sb.normalize_sandbox
+        self.assertIsNone(n(None))
+        self.assertIsNone(n(""))
+        self.assertIsNone(n("  "))
+        self.assertEqual(n(" Docker "), "docker")
+        self.assertEqual(n("LOCAL"), "local")
+        for bad in ("host", "root", True, 1):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                n(bad)
+
+    def test_task_list_validation(self):
+        from tools.delegate_tool_tasks import _normalize_task_list
+        goal = "a sufficiently long goal text"
+        ok, err = _normalize_task_list(None, None, [{"goal": goal, "sandbox": "local"}], None, "leaf", 3)
+        self.assertIsNone(err)
+        self.assertEqual(ok[0]["sandbox"], "local")
+        _, err = _normalize_task_list(None, None, [{"goal": goal, "sandbox": "vm"}], None, "leaf", 3)
+        self.assertIn("Task 0 sandbox must be one of ['docker', 'local']", err)
+
+    def test_schema_advertises_the_track(self):
+        from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
+        prop = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]["sandbox"]
+        self.assertEqual(prop["enum"], ["docker", "local"])
+        self.assertEqual(prop["type"], "string")
+
+
+class RouteTest(_SandboxCase):
+    CMD = "id -un && cat /root/.hermes/keys/SCHEMA.md"
+
+    def test_main_session_is_never_wrapped(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(True)
+        self.assertEqual(self.sb.wrap_terminal_command(self.CMD, "/root"), self.CMD)
+
+    def test_local_track_runs_on_the_host_unchanged(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(True)
+        self.as_child("local")
+        self.assertEqual(self.sb.wrap_terminal_command(self.CMD, "/root"), self.CMD)
+
+    def test_default_track_is_docker(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(True)
+        self.as_child()  # a child without a bound track (or one bound to the default)
+        out = self.sb.wrap_terminal_command(self.CMD, "/root")
+        self.assertIn("docker exec", out)
+        self.assertIn("hermes-sandbox", out)
+        inner = self._container_command(out)
+        self.assertTrue(inner.startswith("printf '%s\\n' '[subagent-sandbox] cwd /root is not under"), inner)  # explained
+        self.assertTrue(inner.endswith(self.CMD), inner)  # the command itself rides inside the container shell
+        self.assertNotIn("/usr/bin/setpriv", out)
+        self.assertIn("not under", out)  # a host cwd outside the workspace is explained to the child
+
+    def test_explicit_docker_fails_closed_when_the_container_is_unusable(self):
+        self.sb._config_default = lambda: "local"
+        self.docker(False)
+        self.user_track(True)
+        self.as_child("docker")
+        out = self.sb.wrap_terminal_command(self.CMD, "/root")
+        self.assertIn("exit 125", out)
+        self.assertNotIn("id -un", out)
+        self.assertEqual(self.sb.effective_mode(), self.sb._REFUSED)
+
+    def test_default_docker_falls_back_to_the_unprivileged_user_track(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(False)
+        self.user_track(True)
+        self.as_child()
+        out = self.sb.wrap_terminal_command(self.CMD, "/root")
+        self.assertIn("--reuid 1001", out)
+        self.assertNotIn("docker exec", out)
+
+    def test_default_docker_without_any_sandbox_keeps_the_pre_patch_behaviour(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(False)
+        self.user_track(False)
+        self.as_child()
+        self.assertIsNone(self.sb.effective_mode())
+        self.assertEqual(self.sb.wrap_terminal_command(self.CMD, "/root"), self.CMD)
+
+    def test_config_default_local(self):
+        self.sb._config_default = lambda: "local"
+        self.docker(True)
+        self.sb._resolve = self._saved["_resolve"]
+        self.as_child()
+        self.assertEqual(self.sb.effective_mode(), "local")
+
+    def test_child_scope_binds_the_track_of_the_built_child(self):
+        self.sb._config_default = lambda: "local"
+        self.assertEqual(self.sb.effective_mode(), None)  # not a child
+        self.as_child()
+        with self.sb.child_sandbox_scope(SimpleNamespace(_delegate_sandbox="docker")):
+            self.assertEqual(self.sb._MODE.get(), "docker")
+        self.assertIsNone(self.sb._MODE.get())
+        with self.sb.child_sandbox_scope(SimpleNamespace()):  # a child built before the patch
+            self.assertEqual(self.sb.effective_mode(), "local")
+
+    def test_docker_track_maps_an_explicit_workdir_into_the_container(self):
+        self.sb._config_default = lambda: "docker"
+        self.docker(True)
+        self.as_child()
+        out = self.sb.wrap_terminal_command("pwd", "/root", workdir=os.path.join(WORKSPACE, "repo"))
+        self.assertIn(" exec -w /workspace/repo ", out)
+        self.assertNotIn("not under", out)
+
+    def test_child_mode_follows_task_then_config(self):
+        self.sb._config_default = lambda: "local"
+        self.assertEqual(self.sb.child_mode("docker"), "docker")
+        self.assertEqual(self.sb.child_mode(None), "local")
+        self.assertEqual(self.sb.child_mode("nonsense"), "local")  # invalid never escalates
+
+
+class ContainerGuardTest(_SandboxCase):
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bin = Path(self.tmp.name)
+        os.environ["HERMES_HOME"] = HOME
+        self._path = os.environ.get("PATH")
+        os.environ["PATH"] = f"{self.bin}:{self._path}"
+        self.settings = {"container": "hermes-sandbox", "workspace": WORKSPACE, "home": HOME}
+
+    def tearDown(self):
+        os.environ["PATH"] = self._path
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def fake_docker(self, payload: str, exit_code=0):
+        script = self.bin / "docker"
+        script.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(payload)}\nexit {exit_code}\n")
+        script.chmod(0o755)
+
+    def test_running_unprivileged_container_with_only_the_workspace_is_accepted(self):
+        self.fake_docker(_container_json())
+        info = self.dk._inspect(self.settings)
+        self.assertEqual(info["container"], "hermes-sandbox")
+        self.assertIsNone(info["env_file"])
+
+    def test_refuses_root_stopped_privileged_and_over_mounted_containers(self):
+        cases = {
+            "root": _container_json(user=""),
+            "stopped": _container_json(running=False),
+            "privileged": _container_json(privileged=True),
+            "keys": _container_json(mounts=[{"Source": os.path.join(HOME, "keys"), "Destination": "/keys"}]),
+            "hermes_home": _container_json(mounts=[{"Source": HOME, "Destination": "/h"}]),
+            "workspace_sibling": _container_json(mounts=[
+                {"Source": WORKSPACE, "Destination": "/workspace"},
+                {"Source": os.path.join(HOME, "hermes-agent"), "Destination": "/repo"}]),
+            "docker_sock": _container_json(mounts=[{"Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"}]),
+        }
+        for label, payload in cases.items():
+            with self.subTest(label):
+                self.fake_docker(payload)
+                self.assertIsNone(self.dk._inspect(self.settings))
+                self.dk._WARNED.clear()
+
+    def test_missing_container_and_broken_docker_are_not_fatal(self):
+        self.fake_docker("no such object", exit_code=1)
+        self.assertIsNone(self.dk._inspect(self.settings))
+        self.fake_docker("not json")
+        self.assertIsNone(self.dk._inspect(self.settings))
+        self.bin.joinpath("docker").unlink()
+        os.environ["PATH"] = str(self.bin)  # no docker CLI anywhere: not fatal either
+        self.assertIsNone(self.dk._inspect(self.settings))
+
+    def test_container_cwd_maps_only_the_workspace(self):
+        c = self.dk.container_cwd
+        self.assertEqual(c(WORKSPACE, WORKSPACE), "/workspace")
+        self.assertEqual(c(os.path.join(WORKSPACE, "repo", "src"), WORKSPACE), "/workspace/repo/src")
+        self.assertIsNone(c("/root", WORKSPACE))
+        self.assertIsNone(c("/root/.hermes/hermes-agent", WORKSPACE))
+        self.assertIsNone(c(WORKSPACE + "-evil", WORKSPACE))
+
+    def test_env_file_is_optional_and_warns_when_not_private(self):
+        keys = Path(HOME) / "keys"
+        self.assertIsNone(self.dk._env_file(self.settings))  # absent: nothing injected, no error
+        keys.mkdir(parents=True)
+        env = keys / "sandbox.env"
+        env.write_text("GITHUB_TOKEN=dummy\n")
+        env.chmod(0o600)
+        try:
+            self.assertEqual(self.dk._env_file(self.settings), str(env))
+            self.assertNotIn("env_file_mode", self.dk._WARNED)
+            env.chmod(0o644)
+            self.assertEqual(self.dk._env_file(self.settings), str(env))  # still injected, but flagged
+            self.assertIn("env_file_mode", self.dk._WARNED)
+        finally:
+            env.unlink()
+            keys.rmdir()
+
+    def test_wrap_quotes_everything_and_passes_the_env_file_by_path(self):
+        info = {"docker": "/usr/bin/docker", "container": "hermes-sandbox", "workspace": WORKSPACE,
+                "home": HOME, "env_file": os.path.join(HOME, "keys", "sandbox.env")}
+        cmd = "echo \"$(id -un)\"; rm -rf /tmp/x '$HOME'"
+        out = self.dk.wrap(cmd, os.path.join(WORKSPACE, "repo"), info)
+        self.assertIn("/usr/bin/docker exec -w /workspace/repo -e HERMES_SANDBOX=docker "
+                      "--env-file " + shlex.quote(info["env_file"]) + " hermes-sandbox bash -c ", out)
+        inner = self._container_command(out)  # un-nest host line -> container script -> command
+        self.assertTrue(inner.endswith(cmd), inner)  # intact: every quote survived the two quoting layers
+        self.assertIn("setsid bash -c", out)      # the command gets its own process group ...
+        self.assertIn("kill -TERM --", out)       # ... which the detached babysitter kills
+        self.assertIn('wait "$__hermes_d"; exit $?', out)
+        self.assertNotIn("--privileged", out)
+        self.assertNotIn("-u root", out)
+
+
+class ContinueTest(_SandboxCase):
+    def test_resume_spec_keeps_the_track(self):
+        from agent.subagents.resumable import _spec
+        child = SimpleNamespace(session_id="s1", model="m", _delegate_resume={
+            "goal": "g", "context": "c", "toolsets": None, "sandbox": "local", "endpoint": (), "route": None})
+        self.assertEqual(_spec(child)["sandbox"], "local")
+        child._delegate_resume.pop("sandbox")
+        self.assertIsNone(_spec(child)["sandbox"])
+
+
+if __name__ == "__main__":
+    unittest.main()

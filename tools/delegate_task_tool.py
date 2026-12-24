@@ -167,6 +167,18 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                             items={"type": "string"},
                             maxItems=_MAX_TASK_IMAGES,
                         ),
+                        "sandbox": _p(
+                            "string",
+                            "Where this child's terminal commands run. 'docker' (default): inside the "
+                            "unprivileged container hermes-sandbox, cut off from the host (no /root/.hermes, no host "
+                            "keys, no docker); its only shared directory is /workspace = the host's "
+                            "~/.hermes/sandbox-workspace, with git/python3/curl available. Use for ordinary and "
+                            "untrusted work: cloning repos, running external scripts, research. 'local': on the "
+                            "host with the Hermes service's full privileges (can read/write ~/.hermes, run backups "
+                            "and host operations). Choose 'local' ONLY when the task needs host access; never for "
+                            "untrusted code or external scripts.",
+                            enum=["docker", "local"],
+                        ),
                         "group": _p(
                             "string",
                             "Result-delivery bucket. Tasks sharing a group return together in ONE message once all of "

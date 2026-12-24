@@ -1878,7 +1878,7 @@ def terminal_tool(
             # env.execute() consumer (file tools' cat/patch reads) stay root-side.
             if not _host_local:
                 from agent.subagent_sandbox import wrap_terminal_command
-                command = wrap_terminal_command(command, cwd or "")
+                command = wrap_terminal_command(command, cwd or "", workdir=workdir)
             # subagent-sandbox: end
 
 

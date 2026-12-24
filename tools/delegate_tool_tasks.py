@@ -100,6 +100,13 @@ def _normalize_task_list(
             return None, f"Task {i} must be an object, got {type(task).__name__}."
         if not task.get("goal", "").strip():
             return None, f"Task {i} is missing a 'goal'."
+        # subagent-sandbox-docker: optional per-task terminal track ("docker" | "local")
+        if task.get("sandbox") is not None:
+            from agent.subagent_sandbox import normalize_sandbox
+            try:
+                normalize_sandbox(task["sandbox"])
+            except ValueError as exc:
+                return None, f"Task {i} {exc}."
     # The single-goal form is exempt from the batch gate (short goals are valid there).
     batch_error = _validate_batch_tasks(task_list) if isinstance(tasks, list) else None
     return (None, batch_error) if batch_error else (task_list, None)

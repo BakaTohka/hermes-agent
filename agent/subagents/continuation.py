@@ -190,7 +190,8 @@ def _start(
         )
         origin = _capture_origin()  # before the build: child construction clobbers the session-id binding
         children, err = _build_children(
-            [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role="leaf",
+            [{"goal": spec["goal"], "context": spec.get("context"),  # subagent-sandbox-docker: keep the track
+              "sandbox": spec.get("sandbox")}], [None], [route], top_role="leaf",
             max_iterations=delegate_tool_config._get_max_iterations(), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
             rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
