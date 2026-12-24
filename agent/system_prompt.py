@@ -579,6 +579,18 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     Returns ``(parts, soul_loaded)``."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
+    # subagent-prompt: start
+    # Delegated children skip SOUL.md on purpose, so they would fall back to the stock
+    # DEFAULT_AGENT_IDENTITY; use the site-local worker identity file when present.
+    if not _soul_content:
+        try:
+            from agent.subagent_prompt import child_identity
+            _subagent_identity = child_identity(agent)
+        except Exception:
+            _subagent_identity = None
+        if _subagent_identity:
+            return ([_subagent_identity], True)
+    # subagent-prompt: end
     return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
 
 

@@ -203,6 +203,20 @@ def _build_child_system_prompt(
         if _ctx_files.strip():
             parts.append(_CONTEXT_FILES_INTRO + _ctx_files.strip())
     parts.append(_COMPLETION_INSTRUCTIONS)
+
+    # subagent-prompt: start
+    # Site-local addendum (environment and privilege facts, credential red lines, reporting
+    # style) from ~/.hermes/patches/subagent_addendum.md, plus delegation.system_prompt_suffix.
+    # Best-effort and identical for every sibling: a missing file leaves the stock prompt.
+    try:
+        from agent.subagent_prompt import child_prompt_addendum
+        _subagent_addendum = child_prompt_addendum()
+    except Exception:
+        _subagent_addendum = ""
+    if _subagent_addendum:
+        parts.append(_subagent_addendum)
+    # subagent-prompt: end
+
     if role == "orchestrator":
         child_note = _LEAF_CHILDREN_NOTE if child_depth + 1 >= max_spawn_depth else _NESTED_CHILDREN_NOTE
         parts.append(
