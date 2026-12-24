@@ -14,6 +14,7 @@ logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with th
 DELEGATE_BLOCKED_TOOLS = frozenset(
     [
         "delegate_task",  # no recursive delegation
+        "watcher",  # no background channel watchers spawned from subagents
         "clarify",  # no user interaction
         "memory",  # no writes to shared MEMORY.md
         "send_message",  # no cross-platform side effects
