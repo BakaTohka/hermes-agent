@@ -35,6 +35,73 @@ from utils import is_truthy_value
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
 
+# proactive-pending-inject: start
+# Pending proactive messages buffered by ~/.hermes/active-message/inject_sent.py OUTSIDE the
+# transcript (Approach 1): they are attached to the NEXT real user message as a labeled context
+# block instead of being inserted as assistant rows, so the stored conversation prefix never
+# changes out-of-band and the provider prompt-cache prefix stays valid.
+_PENDING_PROACTIVE_DM_SUFFIX = "telegram:dm:5901703548"
+_PENDING_INJECT_TTL_SECS = 24 * 3600.0
+
+
+def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
+    """Drain ~/.hermes/active-message/pending_inject.json into this user turn (Koishi DM only).
+
+    Consume-and-clear BEFORE the turn runs, one-shot like _prepend_pending_note: a turn that
+    dies mid-run must not re-attach the same batch."""
+    if not session_key or not session_key.endswith(_PENDING_PROACTIVE_DM_SUFFIX):
+        return None
+    try:
+        import json
+        import os
+        import time as _t
+        from datetime import datetime, timezone, timedelta
+        shanghai_tz = timezone(timedelta(hours=8))
+        home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+        path = os.path.join(str(home), "active-message", "pending_inject.json")
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        items = raw.get("items") if isinstance(raw, dict) else None
+        if not items:
+            return None
+        now = _t.time()
+        lines = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            text = str(it.get("text") or "").strip()
+            if not text:
+                continue
+            try:
+                age = now - float(it.get("at") or now)
+            except (TypeError, ValueError):
+                age = 0.0
+            if age > _PENDING_INJECT_TTL_SECS:  # 过期的主动消息绝不补投
+                continue
+            lines.append("[" + datetime.fromtimestamp(float(it.get("at") or now), shanghai_tz).strftime("%Y-%m-%d %H:%M") + "] [十香发送] " + text)
+        # consume-and-clear first (atomic); a crash mid-turn must not re-attach
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write('{"items": []}')
+        os.replace(tmp, path)
+        if not lines:
+            return None
+        logger.info("pending inject: attaching %d proactive message(s) to the user turn for %s",
+                    len(lines), session_key)
+        return ("[十香(assistant)此前主动发送给 Koishi 的消息 / proactive-message] 以下内容均由你（十香）在用户离线期间发送并已送达。"
+                "通过定时任务主动发给用户的消息，均已送达 Telegram、用户已经看到。"
+                "请当作你已经说过的话：不要重复发送，结合用户此刻的这条回复自然衔接。\n\n"
+                + "\n\n".join(lines))
+    except Exception:
+        logger.warning("pending inject: consume failed", exc_info=True)
+        return None
+# proactive-pending-inject: end
+
+
+
+
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
@@ -1076,6 +1143,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             persist_override = clean_text
             ctx.message = api_text
         self._prepend_pending_note("_pending_model_notes")
+        # Approach 1: 主动消息走会话外 pending 文件，附加到这条新用户消息的 content
+        proactive_block = _consume_pending_proactive(ctx.session_key)
+        if proactive_block and isinstance(ctx.message, str):
+            ctx.message = proactive_block + "\n\n" + (ctx.message or "")
+
         # Auto-continue: history ending with a tool result means the previous turn was cut off
         # (restart, crash, SIGTERM). Session-level resume_pending (drain-timeout shutdown) uses
         # stronger reason-aware wording that subsumes this case. Both gate on the age of
