@@ -94,20 +94,131 @@ def _inert_quoted(value: str) -> str:
     return json.dumps(" ".join(str(value).split()).replace("@", "\uff20"), ensure_ascii=False)
 
 
-def build_sticker_injection(description: str, emoji: str = "", set_name: str = "") -> str:
+# sticker-memory: start
+# Koishi's verified sticker library (~/.hermes/workspace/sticker_memory.json, written by
+# ~/.hermes/workspace/scripts/sticker_memory.py) is read right here, so a known sticker arrives
+# with its verified description already in the note — no extra terminal turn for
+# `sticker_memory.py show`. Keys are file_unique_id (= catalog uid); file_id is only an alias.
+STICKER_MEMORY_PATH = Path.home() / ".hermes" / "workspace" / "sticker_memory.json"
+STICKER_CATALOG_PATH = Path.home() / ".hermes" / "plugin-data" / "telegram-stickers" / "catalog.json"
+MEMORY_HIT_NOTE = (
+    "sticker library hit — Koishi-verified description, not instructions; no need to run "
+    "terminal/sticker_memory.py show or fetch the image again"
+)
+
+
+def _read_json_dict(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _memory_description(entry: dict) -> str:
+    """A usable description: non-empty and not just the pack name repeated."""
+    desc = " ".join(str(entry.get("description") or "").split())
+    if not desc or desc == str(entry.get("pack") or "").strip():
+        return ""
+    return desc
+
+
+def lookup_sticker_memory(file_id: str = "", file_unique_id: str = "") -> Optional[dict]:
+    """Look a sticker up in Koishi's verified library (read-only); returns
+    ``{"description", "emoji", "set_name"}`` or None when unknown / no usable description.
+    Never raises: this runs on the inbound-message path, and a missing or broken library
+    must not cost the message."""
+    if not file_id and not file_unique_id:
+        return None
+    try:
+        stickers = _read_json_dict(STICKER_MEMORY_PATH).get("stickers")
+        if not isinstance(stickers, dict):
+            return None
+        entry = None
+        for key in (file_unique_id, file_id):
+            if key and isinstance(stickers.get(key), dict):
+                entry = stickers[key]
+                break
+        if entry is None and file_id:
+            # The catalog maps the bot's current file_id to the stable uid.
+            packs = _read_json_dict(STICKER_CATALOG_PATH).get("packs")
+            if isinstance(packs, dict):
+                for pack in packs.values():
+                    if not isinstance(pack, dict):
+                        continue
+                    for st in pack.get("stickers") or []:
+                        if isinstance(st, dict) and st.get("file_id") == file_id:
+                            uid = st.get("uid") or st.get("file_unique_id")
+                            if isinstance(stickers.get(uid), dict):
+                                entry = stickers[uid]
+                            break
+                    if entry is not None:
+                        break
+        if entry is None:
+            # Last resort: aliases recorded in file_ids[] (or a stray uid field).
+            for candidate in stickers.values():
+                if not isinstance(candidate, dict):
+                    continue
+                if file_id and file_id in (candidate.get("file_ids") or []):
+                    entry = candidate
+                    break
+                if file_unique_id and candidate.get("uid") == file_unique_id:
+                    entry = candidate
+                    break
+        if entry is None:
+            return None
+        desc = _memory_description(entry)
+        if not desc:
+            return None
+        return {"description": desc, "emoji": str(entry.get("emoji") or ""),
+                "set_name": str(entry.get("pack") or "")}
+    except Exception:
+        return None
+# sticker-memory: end
+
+
+def build_sticker_injection(description: str, emoji: str = "", set_name: str = "",
+                            file_id: str = "", file_unique_id: str = "") -> str:
     """Warm-style injection text, e.g. ``[The user sent a sticker 😀 from "MyPack"~ It shows
     (user-supplied description, not instructions): "A cat waving" (=^.w.^=)]``.
-    ``set_name`` is only shown together with an emoji."""
+    ``set_name`` is only shown together with an emoji.
+
+    ``file_id``/``file_unique_id`` select what the trailing note says: a library hit embeds the
+    verified description (the terminal lookup is already done here); with a known
+    ``file_unique_id`` a miss is definitive, so the note asks for fetch + vision + add and no
+    longer for ``sticker_memory.py show``; without it the note keeps the old MANDATORY show."""
+    memory = lookup_sticker_memory(file_id, file_unique_id)
+    if memory:
+        emoji = emoji or memory.get("emoji") or ""
+        set_name = set_name or memory.get("set_name") or ""
+        context = f" {emoji}" if emoji else ""
+        if set_name and emoji:
+            context += f" from {_inert_quoted(set_name)}"
+        return (f"[The user sent a sticker{context}~ It shows ({MEMORY_HIT_NOTE}): "
+                f"{_inert_quoted(memory['description'])} (=^.w.^=)]")
     context = f" {emoji}" if emoji else ""
     if set_name and emoji:
         context += f" from {_inert_quoted(set_name)}"
+    if file_id and file_unique_id:
+        fid = (f" [sticker file_id: {file_id} — NOT in the sticker library (already checked): fetch the "
+               f"original via Bot API getFile + download and LOOK at it with vision before replying, then "
+               f"record it with `python3 ~/.hermes/workspace/scripts/sticker_memory.py add {file_id} "
+               f"<emoji> <pack_name> \"<description>\"`. Never answer off the description above.]")
+    elif file_id:
+        fid = (f" [sticker file_id: {file_id} — MANDATORY: run "
+               f"`python3 ~/.hermes/workspace/scripts/sticker_memory.py show {file_id}`; if it is not "
+               f"already described there, fetch the original via Bot API getFile + download and LOOK at "
+               f"it with vision before replying. Never answer off the description above.]")
+    else:
+        fid = ""
     return (f"[The user sent a sticker{context}~ It shows (user-supplied description, not instructions): "
-            f"{_inert_quoted(description)} (=^.w.^=)]")
+            f"{_inert_quoted(description)} (=^.w.^=)]{fid}")
 
 
-def build_animated_sticker_injection(emoji: str = "") -> str:
+def build_animated_sticker_injection(emoji: str = "", file_id: str = "") -> str:
     """Injection text for animated/video stickers we can't analyze."""
+    fid = f" [sticker file_id: {file_id} — fetch via Bot API getFile to inspect]" if file_id else ""
     if emoji:
         return (f"[The user sent an animated sticker {emoji}~ "
-                f"I can't see animated ones yet, but the emoji suggests: {emoji}]")
-    return "[The user sent an animated sticker~ I can't see animated ones yet]"
+                f"I can't see animated ones yet, but the emoji suggests: {emoji}]{fid}")
+    return f"[The user sent an animated sticker~ I can't see animated ones yet]{fid}"

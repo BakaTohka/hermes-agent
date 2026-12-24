@@ -6258,17 +6258,30 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Describe a sticker via vision, cached by file_unique_id; animated/video stickers get an emoji placeholder."""
         from gateway.sticker_cache import (
             get_cached_description, cache_sticker_description_async, build_sticker_injection,
-            build_animated_sticker_injection, STICKER_VISION_PROMPT)
+            build_animated_sticker_injection, STICKER_VISION_PROMPT, lookup_sticker_memory)
         sticker = msg.sticker
         emoji = sticker.emoji or ""
         set_name = sticker.set_name or ""
-        if sticker.is_animated or sticker.is_video:
-            event.text = build_animated_sticker_injection(emoji)
+        file_id = getattr(sticker, "file_id", "") or ""
+        file_unique_id = getattr(sticker, "file_unique_id", "") or ""
+        # sticker-memory: start — library hit: the note carries the verified description, skip
+        # the download + vision call entirely (the lookup inside build_sticker_injection repeats
+        # it read-only and formats the hit note).
+        memory = lookup_sticker_memory(file_id, file_unique_id)
+        if memory:
+            event.text = build_sticker_injection(
+                memory["description"], memory["emoji"] or emoji, memory["set_name"] or set_name,
+                file_id=file_id, file_unique_id=file_unique_id)
+            logger.info("[Telegram] Sticker memory hit: %s", file_unique_id)
             return
-        cached = get_cached_description(sticker.file_unique_id)
+        # sticker-memory: end
+        if sticker.is_animated or sticker.is_video:
+            event.text = build_animated_sticker_injection(emoji, file_id=file_id)
+            return
+        cached = get_cached_description(file_unique_id)
         if cached:
-            event.text = build_sticker_injection(cached["description"], cached.get("emoji", emoji), cached.get("set_name", set_name))
-            logger.info("[Telegram] Sticker cache hit: %s", sticker.file_unique_id)
+            event.text = build_sticker_injection(cached["description"], cached.get("emoji", emoji), cached.get("set_name", set_name), file_id=file_id, file_unique_id=file_unique_id)
+            logger.info("[Telegram] Sticker cache hit: %s", file_unique_id)
             return
         fallback = f"a sticker with emoji {emoji}" if emoji else "a sticker"
         try:
@@ -6280,13 +6293,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             result = json.loads(await vision_analyze_tool(image_url=cached_path, user_prompt=STICKER_VISION_PROMPT))
             if result.get("success"):
                 description = result.get("analysis", "a sticker")
-                await cache_sticker_description_async(sticker.file_unique_id, description, emoji, set_name)
-                event.text = build_sticker_injection(description, emoji, set_name)
+                await cache_sticker_description_async(file_unique_id, description, emoji, set_name)
+                event.text = build_sticker_injection(description, emoji, set_name, file_id=file_id, file_unique_id=file_unique_id)
             else:
-                event.text = build_sticker_injection(fallback, emoji, set_name)
+                event.text = build_sticker_injection(fallback, emoji, set_name, file_id=file_id, file_unique_id=file_unique_id)
         except Exception as e:
             logger.warning("[Telegram] Sticker analysis error: %s", _redact_telegram_error_text(e), exc_info=True)
-            event.text = build_sticker_injection(fallback, emoji, set_name)
+            event.text = build_sticker_injection(fallback, emoji, set_name, file_id=file_id, file_unique_id=file_unique_id)
 
     def _reload_dm_topics_from_config(self) -> None:
         """Re-read dm_topics from config.yaml so externally created topics work without restart."""
