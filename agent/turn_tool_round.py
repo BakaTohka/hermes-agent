@@ -90,9 +90,13 @@ def run_tool_round(
 
     # Normalize only this unpersisted turn. Each local bridge entry must pass
     # through the same scope, approvals, state and scheduling as a singleton.
-    from agent.tool_call_batches import expand_local_tool_batches, prune_native_tool_blocks
+    from agent.tool_call_batches import prune_native_tool_blocks
     provider_data = getattr(assistant_message, "provider_data", None)
-    assistant_message.tool_calls = expand_local_tool_batches(assistant_message.tool_calls, provider_data=provider_data)
+    # tool-call-batch-1to1: DO NOT call expand_local_tool_batches here. A multi-entry
+    # tool_call must stay ONE assistant tool_call with ONE tool result: splitting it
+    # into N tool_calls (with minted call_<hex> ids) breaks agy-tui parked-turn pairing
+    # and drops the prompt cache to 0%. tools.local_batch runs the children and merges
+    # their results into the single parent result instead.
 
     # Post-call guardrails. A dropped call gets no result, so it must leave the native
     # replay sidecars too (before id normalization, while their ids still match).

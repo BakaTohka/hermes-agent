@@ -209,6 +209,18 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
         return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call), None
     if function_name == ts.TOOL_DESCRIBE_NAME:
         return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call), None
+    # tool-call-batch-1to1: a multi-entry batch with any local tool stays ONE assistant
+    # tool_call and gets ONE merged tool result. tools.local_batch executes every child
+    # through the ordinary single-entry bridge path (scope/schema/hooks/approvals).
+    try:
+        from tools.local_batch import LOCAL_BATCH_SENTINEL
+    except ImportError:  # patch not installed: upstream local_batch_error path stays
+        LOCAL_BATCH_SENTINEL = None
+    if LOCAL_BATCH_SENTINEL is not None:
+        _entries, _err = ts.normalize_tool_call_entries(args)
+        if (_err is None and len(_entries) > 1
+                and any(not ts.is_connector_name(e["name"]) for e in _entries)):
+            return None, (LOCAL_BATCH_SENTINEL, {"calls": _entries}, False)
     # Session-scoped names for the error path below: a core tool stripped from this
     # session (clarify in a subagent) must not be told to "call it directly".
     underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
@@ -434,6 +446,15 @@ def handle_function_call(
         from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
             return _emit(dispatch_connector_batch(
+                underlying[1]["calls"], ids, user_task=user_task,
+                enabled_tools=enabled_tools, middleware_trace=trace,
+                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+            ), duration_ms=_elapsed_ms(start))
+        # tool-call-batch-1to1: one model tool_call -> one merged tool result. Never
+        # split the batch into N assistant tool_calls (agy-tui parked-turn mismatch).
+        if underlying[0] == "__local_tool_call_batch__":
+            from tools.local_batch import dispatch_local_bridge_batch
+            return _emit(dispatch_local_bridge_batch(
                 underlying[1]["calls"], ids, user_task=user_task,
                 enabled_tools=enabled_tools, middleware_trace=trace,
                 enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
