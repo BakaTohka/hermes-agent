@@ -1,0 +1,192 @@
+"""The ``watcher`` tool (``tools/watcher_tool.py``): start, stop and status of a resident listener.
+
+The daemon here is a real child process (a stand-in loop that writes the same status file), so
+start, liveness and the SIGTERM stop run against the process table, not a mock of it.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tools import watcher_tool
+from tests.tools.watcher_fakes import stub_gateway_intent_probe
+from tools.registry import registry
+from tools.toolsets import resolve_toolset
+from tools.watchers import spool
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_FAKE_DAEMON = r'''
+import os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from tools.watchers.spool import process_start, write_status
+home = Path(sys.argv[2])
+stopping = [False]
+signal.signal(signal.SIGTERM, lambda *args: stopping.__setitem__(0, True))
+started = time.time()
+def write(state):
+    write_status(home, kind="tohka", pid=os.getpid(), pid_start=process_start(os.getpid()), state=state,
+                 heartbeat_at=time.time(), started_at=started, endpoint={"model": "group/auto", "host": "x:1"},
+                 counters={"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}, connected=True)
+write("running")
+while not stopping[0]:
+    write("running")
+    time.sleep(0.05)
+write("stopped")
+'''
+
+
+@pytest.fixture
+def armed(tmp_path, monkeypatch):
+    """A session that may run a watcher, whose daemon is the stand-in loop."""
+    import hermes_constants
+
+    spawned = []
+
+    script = tmp_path / "fake_watcher_daemon.py"
+    script.write_text(_FAKE_DAEMON, encoding="utf-8")
+
+    def fake_spawn(kind, directory, server_url, token):
+        process = subprocess.Popen([sys.executable, str(script), str(REPO_ROOT), str(directory)],
+                                   cwd=str(REPO_ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        spawned.append(process)
+        return process
+
+    monkeypatch.setattr(watcher_tool, "_delivery_refusal", lambda: None)
+    monkeypatch.setattr(watcher_tool, "_config", dict)
+    stub_gateway_intent_probe(monkeypatch)
+    monkeypatch.setattr(watcher_tool, "_spawn_daemon", fake_spawn)
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+    for name, value in {"HERMES_SESSION_KEY": "agent:main:telegram:dm:123:45", "HERMES_SESSION_ID": "sess-1",
+                        "HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "123",
+                        "HERMES_SESSION_CHAT_TYPE": "dm", "HERMES_SESSION_USER_ID": "7", "HERMES_SESSION_USER_NAME": "koishi"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TOHKA_MCP_TOKEN", raising=False)
+    yield tmp_path, spawned
+    for process in spawned:
+        if process.poll() is None:
+            process.kill()
+
+
+def _call(action, kind="tohka", **extra):
+    return json.loads(watcher_tool.watcher(action=action, kind=kind, **extra))
+
+
+def _state_dir(tmp_path, kind="tohka"):
+    return spool.state_dir(tmp_path, kind)
+
+
+def test_start_runs_the_daemon_and_records_the_session_to_wake(armed):
+    _, spawned = armed
+    result = _call("start")
+    assert result["ok"] is True and result["state"] == "running"
+    assert result["pid"] == spawned[0].pid and result["watcher_id"] == "watcher-tohka"
+    assert result["reflex"] == {"model": "group/auto", "host": "x:1"}
+    assert "[WATCHER tohka]" in result["note"] and "Do not resume" in result["note"]
+    route = spool.read_route(_state_dir(armed[0]))
+    assert (route["session_key"], route["parent_session_id"], route["platform"], route["chat_id"]) == (
+        "agent:main:telegram:dm:123:45", "sess-1", "telegram", "123")
+    assert "token" not in json.dumps(route).lower()
+
+
+def test_starting_a_running_watcher_changes_nothing(armed):
+    _, spawned = armed
+    assert _call("start")["state"] == "running"
+    again = _call("start")
+    assert again["ok"] is True and again["already_running"] is True
+    assert len(spawned) == 1
+
+
+def test_status_stop_and_status_again(armed):
+    _, spawned = armed
+    _call("start")
+    live = _call("status")
+    assert (live["state"], live["pid"], live["uptime_s"] is not None) == ("running", spawned[0].pid, True)
+    stopped = _call("stop")
+    assert (stopped["ok"], stopped["state"], stopped["was_running"], stopped["by"]) == (True, "stopped", True, "stopped")
+    assert spawned[0].wait(timeout=10) == 0, "the daemon exits on SIGTERM"
+    assert _call("status")["state"] == "stopped"
+    assert _call("stop")["was_running"] is False
+
+
+def test_a_daemon_that_died_on_its_own_is_not_reported_running(tmp_path, monkeypatch):
+    stub_gateway_intent_probe(monkeypatch)
+    import hermes_constants
+
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+    gone = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    directory = _state_dir(tmp_path)
+    spool.write_status(directory, kind="tohka", pid=gone.pid, pid_start=spool.process_start(gone.pid),
+                       state="running", heartbeat_at=time.time(), started_at=time.time())
+    gone.kill()
+    gone.wait(timeout=10)
+    live = _call("status")
+    assert live["state"] == "stopped", "a dead pid is a stopped watcher, never a live one"
+    reused = spool.process_alive(gone.pid, spool.process_start(os.getpid()))
+    assert reused is False, "a pid whose start time differs is another process"
+
+
+def test_kind_and_action_are_checked(armed):
+    assert _call("start", kind="qq") == {"ok": False, "error": "The 'qq' watcher has no listener yet; only 'tohka' has one.",
+                                         "kind": "qq"}
+    assert "Unknown watcher kind" in _call("start", kind="matrix")["error"]
+    assert "Unknown action" in _call("explode")["error"]
+    assert "needs kind" in _call("status", kind="")["error"]
+
+
+def test_a_session_that_cannot_be_woken_refuses_before_starting_anything(monkeypatch):
+    from agent import runtime_session_store
+
+    monkeypatch.setattr(runtime_session_store, "is_worker_process", lambda: True)
+    result = _call("start")
+    assert result["ok"] is False and "unavailable in this session" in result["error"]
+    with pytest.raises(NotImplementedError):
+        from tools.watchers import load_adapter
+        load_adapter("qq")
+
+
+def test_channel_token_comes_from_the_environment_or_the_mcp_header(monkeypatch):
+    monkeypatch.delenv("TOHKA_MCP_TOKEN", raising=False)
+    config = {"mcp_servers": {"tohka": {"headers": {"Authorization": "Bearer ${TOHKA_TEST_TOKEN}"}}}}
+    assert watcher_tool.channel_token(config, "tohka") == ""
+    monkeypatch.setenv("TOHKA_TEST_TOKEN", "from-config-1")
+    assert watcher_tool.channel_token(config, "tohka") == "from-config-1"
+    monkeypatch.setenv("TOHKA_MCP_TOKEN", "from-env-2")
+    assert watcher_tool.channel_token(config, "tohka") == "from-env-2", "the environment variable wins"
+    assert watcher_tool.channel_token(config, "qq") == ""
+
+
+def test_the_daemon_gets_the_token_through_its_environment_only(tmp_path, monkeypatch):
+    stub_gateway_intent_probe(monkeypatch)
+    calls = {}
+
+    real_popen = subprocess.Popen
+
+    def fake_popen(command, **kwargs):
+        calls.update(command=[str(c) for c in command], env=kwargs["env"])
+        return real_popen([sys.executable, "-c", "import time; time.sleep(0.01)"])
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:telegram:dm:1:1")
+    watcher_tool._spawn_daemon("tohka", tmp_path, "http://127.0.0.1:8000", "sec-ret-value")
+    assert "sec-ret-value" not in " ".join(calls["command"]), "never on the command line"
+    assert calls["command"][1].endswith("tools/watchers/daemon.py"), "run as a script: the cwd never shadows the package"
+    assert calls["env"]["TOHKA_MCP_TOKEN"] == "sec-ret-value"
+    assert calls["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(REPO_ROOT)
+    assert "notify_on_complete" not in " ".join(calls["command"])
+    calls.clear()
+    watcher_tool._spawn_daemon("tohka", tmp_path, "http://127.0.0.1:8000", "")
+    assert "TOHKA_MCP_TOKEN" not in calls["env"], "an empty token is not inherited from this process either"
+
+
+def test_the_tool_is_registered_and_reachable_through_the_delegation_toolset():
+    entry = registry.get_entry("watcher")
+    assert entry is not None and entry.toolset == "delegation"
+    assert registry.get_schema("watcher")["parameters"]["required"] == ["action", "kind"]
+    assert "watcher" in resolve_toolset("delegation", include_registry=False)

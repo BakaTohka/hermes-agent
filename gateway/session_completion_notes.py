@@ -27,6 +27,10 @@ from functools import partial
 # ``_completion_delivery_identity`` kinds: an async delegation's result, a background process's exit
 # and its watch-pattern notices.
 _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled'})
+# A watcher daemon's report (tools/watchers) is the user talking to a channel the main session
+# answers for, often with no viewer on this session: it always runs as a turn, never a note to
+# read later, whatever a later edit adds to _NOTED_PRODUCERS.
+ALWAYS_TURN_PRODUCERS = frozenset({'watcher_event'})
 # A cron result for a local chat (``session_cron.deliver_to_local_chat``) is finished text: a note
 # with or without a viewer, since a turn over it would only spend a model call (#143547 CRON-11).
 # A plugin card (``gateway/plugin_cards.py``) is never a turn either, on a local or a messaging route.
@@ -54,10 +58,11 @@ def _noted_descriptor(row):
     return native if native is not None and _producer(native['identity']) in _NATIVE_NOTED else None
 
 
-def noted_completion(row):
+def noted_completion(row) -> bool:
     """*row* is a local completion admission (or a plugin card): a note when it runs with no viewer
     attached (unless it wakes its parent, which ``note_if_unviewed`` decides when it runs)."""
-    return _noted_descriptor(row) is not None
+    descriptor = _noted_descriptor(row)
+    return descriptor is not None and _producer(descriptor['identity']) not in ALWAYS_TURN_PRODUCERS
 
 
 def _closed_by_user(authority, session_id):

@@ -1,0 +1,150 @@
+"""The reflex layer of a watcher (``tools/watchers/reflex.py``): one stateless call, safe without it."""
+
+import json
+
+import pytest
+
+from tests.tools.watcher_fakes import FakeChatEndpoint
+from tools.watchers import reflex
+
+
+class _Calls:
+    """A stand-in for the model call: records each request and answers from a script."""
+
+    def __init__(self, *answers: object, error: Exception | None = None) -> None:
+        self.answers = list(answers)
+        self.error = error
+        self.requests: list[list[dict]] = []
+
+    def __call__(self, messages: list[dict], **_: object) -> dict:
+        self.requests.append(messages)
+        if self.error is not None:
+            raise self.error
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _event(source: str, text: str = "", **meta: object) -> dict:
+    return {"source": source, "text": text, "priority": 100, "meta": meta}
+
+
+def test_pet_touch_is_answered_locally_with_one_call_and_spooled_nothing():
+    calls = _Calls({"ja": "なんだ？", "zh": "怎么了？", "expr": "にこ", "gesture": "bounce"})
+    choice = reflex.decide(_event("pet", action="tap", tone="soft", phrase_budget="normal", expr="笑顔"), [], complete=calls)
+    assert choice["route"] == "reflex"
+    assert choice["reply"]["ja"] == "なんだ？" and choice["reply"]["expr"] == "にこ"
+    assert len(calls.requests) == 1, "one stateless request, whatever the daemon has seen before"
+    assert "笑顔" not in json.dumps(choice, ensure_ascii=False), "the ladder cue is only a fallback"
+
+
+def test_pet_answer_without_a_cue_takes_the_ladder_cue():
+    calls = _Calls({"ja": "むう", "zh": "唔"})
+    choice = reflex.decide(_event("pet", action="pat", expr="照れ", gesture="lean_in", style="Happy"), [], complete=calls)
+    assert (choice["reply"]["expr"], choice["reply"]["gesture"]) == ("照れ", "lean_in")
+
+
+def test_reply_values_outside_the_whitelists_are_dropped():
+    reply = reflex.sanitize_reply({"ja": "x" * 500, "zh": "y", "expr": "DROP TABLE", "gesture": "rm -rf",
+                                  "style": "Loud", "end_expr": "にこ"})
+    assert len(reply["ja"]) == reflex.JA_LIMIT
+    assert (reply["expr"], reply["gesture"], reply["style"], reply["end_expr"]) == ("通常", "", "Neutral", "にこ")
+
+
+@pytest.mark.parametrize("source", ["pet", "idle"])
+def test_pet_and_idle_fall_back_to_a_rule_based_line_when_the_call_fails(source):
+    for failing in (_Calls(error=reflex.ReflexError("HTTP 500")), _Calls({"unexpected": True}),
+                    _Calls({"ja": "", "zh": ""})):
+        choice = reflex.decide(_event(source, action="tap"), [], complete=failing)
+        assert choice["route"] == "reflex"
+        assert choice["reply"]["ja"] and choice["reply"]["expr"] in reflex.VALID_EXPRS
+
+
+def test_user_event_the_filter_answers_needs_no_main_session():
+    calls = _Calls({"ja": "おはような！[style:Happy]", "zh": "早安！", "expr": "笑顔"})
+    choice = reflex.decide(_event("user", "早上好"), [{"source": "user", "text": "早", "zh": "reflex"}], complete=calls)
+    assert choice["route"] == "reflex" and choice["reply"]["zh"] == "早安！"
+    sent = calls.requests[0][-1]["content"]
+    assert "早上好" in sent and "reflex" in sent, "the event and a few recent lines, nothing more"
+    assert "マスター" in calls.requests[0][0]["content"], "the persona is in the system prompt"
+
+
+def test_user_event_the_filter_hands_over_is_already_summarized():
+    calls = _Calls({"act": "escalate", "intent": "asks what was discussed yesterday", "context": "casual, just greeted",
+                    "cue": "gaze camera"})
+    choice = reflex.decide(_event("user", "昨天我们聊到哪了？"), [], complete=calls)
+    assert choice == {"route": "escalate", "intent": "asks what was discussed yesterday", "context": "casual, just greeted",
+                      "cue": "gaze camera"}
+
+
+def test_user_event_is_never_answered_on_a_failed_call():
+    for failing in (_Calls(error=reflex.ReflexError("timeout")), _Calls({"act": "escalate", "intent": ""})):
+        choice = reflex.decide(_event("user", "帮我查一下明天的天气"), [], complete=failing)
+        assert choice["route"] == "escalate"
+        assert "帮我查一下明天的天气" in json.dumps(choice, ensure_ascii=False), "what was said is not lost"
+
+
+def test_system_and_chat_events_without_a_model_answer():
+    calls = _Calls(error=reflex.ReflexError("HTTP 500"))
+    assert reflex.decide(_event("system", "[系统急停] Ctrl+Shift+Backspace"), [], complete=calls)["route"] == "escalate"
+    assert calls.requests == [], "a kill switch goes straight to the main session"
+    assert reflex.decide(_event("error", "unauthorized_4401"), [], complete=calls)["route"] == "escalate"
+    assert calls.requests == [], "nor does a channel error spend a call"
+    choice = reflex.decide(_event("chat", "主播好"), [], complete=_Calls(error=reflex.ReflexError("HTTP 502")))
+    assert choice["route"] == "escalate"
+
+
+def test_json_answer_is_read_with_or_without_a_code_fence():
+    assert reflex.parse_json_object('```json\n{"ja": " ok "}\n```') == {"ja": " ok "}
+    assert reflex.parse_json_object('Sure! {"ja": "a"} done') == {"ja": "a"}
+    for bad in ("nothing here", "{not json", "[1]", "", None):
+        with pytest.raises(reflex.ReflexError):
+            reflex.parse_json_object(bad)
+
+
+def test_one_request_over_a_real_socket_and_its_error_names_no_credential():
+    endpoint = FakeChatEndpoint()
+    try:
+        endpoint.answers.append((200, {"choices": [{"message": {"content": '{"act": "escalate", "intent": "x"}'}}]}))
+        creds = {"model": "group/auto", "base_url": endpoint.base_url, "api_key": "sk-test-secret-0000",
+                 "api_mode": "chat_completions"}
+        answer = reflex.complete_json([{"role": "user", "content": "hi"}], endpoint=creds, max_tokens=50)
+        assert answer["intent"] == "x"
+        request = endpoint.requests[0]
+        assert request["path"] == "/v1/chat/completions"
+        assert request["authorization"] == "Bearer sk-test-secret-0000"
+        assert request["body"]["model"] == "group/auto" and request["body"]["max_tokens"] == 50
+        assert request["body"]["stream"] is False
+
+        endpoint.answers.append((401, {"error": {"message": "bad key sk-test-secret-0000"}}))
+        with pytest.raises(reflex.ReflexError) as raised:
+            reflex.complete_json([{"role": "user", "content": "hi"}], endpoint=creds)
+        assert "401" in str(raised.value)
+        assert "sk-test-secret-0000" not in str(raised.value), "neither the credential nor the body is quoted"
+        summary = reflex.endpoint_summary(creds)
+        assert summary["model"] == "group/auto" and summary["host"].startswith("127.0.0.1:")
+        assert "sk-test-secret-0000" not in json.dumps(summary)
+    finally:
+        endpoint.close()
+
+
+def test_endpoint_falls_back_to_the_config_block_when_the_resolver_cannot_run(monkeypatch):
+    def broken() -> dict:
+        raise ImportError("no checkout")
+
+    monkeypatch.setattr(reflex, "_delegation_route", broken)
+    monkeypatch.setattr(reflex, "_configured_block", lambda: {
+        "model": "group/auto", "base_url": "http://127.0.0.1:9/v1", "api_key": "k-test", "api_mode": "chat_completions"})
+    monkeypatch.setattr(reflex, "_endpoint_resolved_at", 0.0)
+    try:
+        endpoint = reflex.resolve_endpoint(force=True, now=1000.0)
+        assert (endpoint["model"], endpoint["api_key"]) == ("group/auto", "k-test")
+        assert reflex.resolve_endpoint(now=1001.0) is endpoint, "resolved once, then held"
+        monkeypatch.setattr(reflex, "_configured_block", broken)  # now nothing can resolve a route
+        with pytest.raises(reflex.ReflexError) as raised:
+            reflex.resolve_endpoint(force=True, now=2000.0)
+        assert "ImportError" in str(raised.value), "why, by exception type only: a message may quote a URL"
+    finally:
+        reflex._endpoint_cache.clear()
+        monkeypatch.setattr(reflex, "_endpoint_resolved_at", 0.0)

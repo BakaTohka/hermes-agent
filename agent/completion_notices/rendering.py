@@ -1,8 +1,9 @@
 """Human-readable rendering of ``ProcessRegistry.completion_queue`` events (completion,
-watch_match, watch_disabled, watch_overflow_*, async_delegation) into the
-``[IMPORTANT: ...]`` / ``[ASYNC DELEGATION ...]`` text the CLI drain loop, gateway and
-TUI inject into the agent conversation."""
+watch_match, watch_disabled, watch_overflow_*, async_delegation or the single line of a watcher daemon's ``watcher_event``) into the
+``[IMPORTANT: ...]`` / ``[ASYNC DELEGATION ...]`` / ``[WATCHER ...]`` text the CLI drain loop,
+gateway and TUI inject into the agent conversation."""
 
+import json
 import time
 from dataclasses import dataclass
 from contextlib import suppress
@@ -358,6 +359,17 @@ def _process_accounting_lines(r: dict) -> list:
     return lines
 
 
+WATCHER_EVENT_DISPLAY_TEXT = "Watcher event"
+
+
+def format_watcher_event(evt: dict) -> str:
+    """One line for a watcher daemon's report (``tools/watchers``): the channel and what the main
+    session needs to answer it. Nothing else — no task header, no dispatch time, no transcript
+    path: the daemon that wrote it is still listening, there is nothing to resume or re-dispatch."""
+    payload = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue") if str(evt.get(key) or "").strip()}
+    return f"[WATCHER {evt.get('kind') or 'unknown'}] " + json.dumps(payload, ensure_ascii=False)
+
+
 def _format_async_delegation(evt: dict) -> str:
     """Self-contained re-injection for an async-delegation completion: the FULL
     original task source (goal, context, toolsets, role, model), dispatch time, status
@@ -555,6 +567,8 @@ def format_process_notification(evt: dict) -> str | None:
         return f"[IMPORTANT: {evt.get('message', '')}]"
     if evt_type == "async_delegation":
         return _format_async_delegation(evt)
+    if evt_type == "watcher_event":
+        return format_watcher_event(evt)
     _sid, _cmd = evt.get("session_id", "unknown"), evt.get("command", "unknown")
     _attribution = _delegation_attribution_line(evt)
     if evt.get("handoff_note"):

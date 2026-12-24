@@ -722,8 +722,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 from agent.completion_notices.rendering import should_surface_notification
                 if not should_surface_notification(evt):
                     continue
-                if self._load_background_notifications_mode() == "off":
-                    continue
+                if self._load_background_notifications_mode() == "off" and evt.get("type") != "watcher_event":
+                    continue  # a watcher report is a wake the user armed, not process noise to hide
                 if evt.get("type") == "heartbeat":
                     from gateway.session_automation import deliver_heartbeat
                     delivered = await deliver_heartbeat(self, evt)
@@ -1024,7 +1024,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return (evt_type, producer_id, "")
         # A liveness tick is one watch event like a match: without an identity the session authority
         # refuses it and the drain requeues it forever.
-        if evt_type in {"watch_match", "watch_disabled", "heartbeat"} and evt.get("event_id"):
+        if evt_type in {"watch_match", "watch_disabled", "heartbeat", "watcher_event"} and evt.get("event_id"):
             return (evt_type, str(evt["session_id"]), str(evt["event_id"]))
         if evt_type == "completion":
             producer_id = str(evt.get("session_id") or "")
@@ -1655,6 +1655,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 if last_orphan_sweep is None or time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_INTERVAL_S:
                     last_orphan_sweep = time.monotonic()
                     await asyncio.to_thread(self._sweep_orphaned_completion_ledgers)
+                # What watcher daemons wrote since the last pass goes on the queue first, so the
+                # drain below delivers it in this same tick.
+                await asyncio.to_thread(self._drain_watcher_spool, _pr.completion_queue)
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)
                 # Process completions remain owned by their per-process watchers.
@@ -1684,6 +1687,18 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 finally:
                     self._async_notices_in_delivery = []
             await asyncio.sleep(interval)
+
+    def _drain_watcher_spool(self, completion_queue) -> None:
+        """Move what watcher daemons wrote since the last pass (``tools/watchers/spool.py``) onto
+        the queue as ``watcher_event``. Off the event loop: it reads small files."""
+        from hermes_constants import get_hermes_home
+        from tools.watchers.spool import drain_watcher_events
+        offsets = getattr(self, "_watcher_spool_offsets", None)
+        if offsets is None:
+            offsets = self._watcher_spool_offsets = {}
+            self._watcher_spool_boot = time.time()
+        with _log_suppressed(logging.DEBUG, "Watcher spool drain error: %s"):
+            drain_watcher_events(get_hermes_home(), offsets, completion_queue.put, boot_ts=self._watcher_spool_boot)
 
     async def _deliver_async_delegation_groups(self, groups: dict, _pr) -> None:
         """Deliver each route group as one turn; a refused or failed group goes back on the queue."""
