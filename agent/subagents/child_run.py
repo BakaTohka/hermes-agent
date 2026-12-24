@@ -1077,6 +1077,7 @@ class _ChildRun:
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from agent.subagents.routes import child_profile_scope
+            from agent.subagent_sandbox import child_sandbox_scope
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
             with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")), child_sandbox_scope(child):
                 return child.run_conversation(
