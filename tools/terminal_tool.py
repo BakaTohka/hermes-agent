@@ -22,6 +22,8 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
+import re
+import shlex
 import time
 import threading
 import atexit
@@ -191,6 +193,106 @@ Foreground (default) returns when done; to wait a fixed time, sleep in the foreg
 TERMINAL_FILE_TOOLS_HINT = " Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked"
 TERMINAL_FILE_TOOL_NAMES = frozenset({"read_file", "search_files", "patch", "write_file"})
 TERMINAL_EXECUTE_CODE_HINT = "; for several files or counts, call them in parallel or loop in execute_code"
+
+
+# Cron agents run as an unprivileged user, but the active-message chain must update
+# the host-owned cron registry. Keep this escape hatch deliberately narrow: only
+# the chain's read/create/remove/send operations and its fixed provider-pin helper may
+# bypass the model-facing subagent privilege drop. The normal approval guards still
+# inspect the raw command before this flag is applied.
+_HOST_LOCAL_HERMES = frozenset({"hermes", "/root/.local/bin/hermes"})
+_HOST_LOCAL_NODESEEK = "/root/.local/bin/nodeseek-checkin"
+_HOST_LOCAL_PIN = frozenset({"python3", "/usr/bin/python3"})
+_HOST_LOCAL_CRON_OPTIONS = {
+    "--name": "active-message-chain",
+    "--script": "active-message-build-context.py",
+    "--deliver": "local",
+    "--repeat": "1",
+    "--provider": "custom",
+    "--model": "group/auto",
+}
+_HOST_LOCAL_CRON_FLAGS = frozenset({"--no-wrap-response"})
+_HOST_LOCAL_SCHEDULE = re.compile(r"^[0-9]+[mh]$")
+_HOST_LOCAL_JOB_ID = re.compile(r"^[0-9a-f]{12,}$")
+_HOST_LOCAL_PROMPT_PREFIX = "执行 /root/.hermes/active-message/cron_prompt.txt"
+
+
+def _host_local_hermes_control_plane_command(command: str) -> bool:
+    """Return whether *command* is a narrowly scoped host control-plane call.
+
+    This is intentionally a parser/allowlist, not a substring check: a cron
+    prompt must not be able to turn the host-local exception into arbitrary root
+    shell execution. ``terminal_tool`` still runs all ordinary commands through
+    the configured backend and ``subagent_sandbox``.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens or any(token in {";", "&", "|", "<", ">"} for token in tokens):
+        return False
+    if any(any(ch in token for ch in ("`", "$", "\n", "\r")) for token in tokens):
+        return False
+
+    executable = tokens[0]
+    if len(tokens) == 1 and executable == _HOST_LOCAL_NODESEEK:
+        return True
+    if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["cron", "list"]:
+        return False
+    if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["send", "--to"]:
+        return (
+            len(tokens) == 6
+            and tokens[3] == "telegram:5901703548"
+            and tokens[4] == "--quiet"
+            and bool(tokens[5])
+        )
+    if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["cron", "remove"]:
+        return False
+    if executable in _HOST_LOCAL_PIN and tokens[1:] == ["/root/.hermes/scripts/pin-subagent-provider.py"]:
+        return True
+    if (
+        executable in _HOST_LOCAL_PIN
+        and len(tokens) == 4
+        and tokens[1] == "/root/.hermes/active-message/inject_sent.py"
+        and tokens[2] == "--text"
+        and bool(tokens[3])
+    ):
+        return True
+    if executable not in _HOST_LOCAL_HERMES or tokens[1:3] != ["cron", "create"]:
+        return False
+    # Creation must pass through the fixed root runner, not be composed by a model.
+    return False
+
+    # Parse only the option/value pairs used by active-message chain creation;
+    # reject every other flag and require the final schedule + prompt position.
+    i = 3
+    seen: set[str] = set()
+    while i < len(tokens) and tokens[i].startswith("--"):
+        option = tokens[i]
+        if option in _HOST_LOCAL_CRON_FLAGS:
+            if option in seen:
+                return False
+            seen.add(option)
+            i += 1
+            continue
+        expected = _HOST_LOCAL_CRON_OPTIONS.get(option)
+        if expected is None or option in seen or i + 1 >= len(tokens):
+            return False
+        if tokens[i + 1] != expected:
+            return False
+        seen.add(option)
+        i += 2
+    if seen != set(_HOST_LOCAL_CRON_OPTIONS) | _HOST_LOCAL_CRON_FLAGS:
+        return False
+    if len(tokens) - i != 2:
+        return False
+    schedule, prompt = tokens[i:]
+    return bool(_HOST_LOCAL_SCHEDULE.fullmatch(schedule)) and prompt.startswith(_HOST_LOCAL_PROMPT_PREFIX)
+
 
 # Environment lifecycle state.
 _active_environments: dict[str, Any] = {}
@@ -1768,6 +1870,19 @@ def terminal_tool(
             # force: the caller already vetted the command; the floor still runs.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
 
+            # subagent-sandbox: start
+            # delegate_task children run model-facing terminal commands as the unprivileged
+            # user in delegation.subagent_user (agent.subagent_sandbox). After the guards on
+            # purpose: approvals judge the RAW command, the wrapper only drops privilege.
+            # _host_local (Hermes' own control-plane commands) and every internal
+            # env.execute() consumer (file tools' cat/patch reads) stay root-side.
+            if not _host_local:
+                from agent.subagent_sandbox import wrap_terminal_command
+                command = wrap_terminal_command(command, cwd or "")
+            # subagent-sandbox: end
+
+
+
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
@@ -1945,6 +2060,7 @@ def _handle_terminal(args, **kw):
         watch_patterns=watch_patterns,
         heartbeat=heartbeat,
         persist_on_release=persist_on_release,
+        _host_local=_host_local_hermes_control_plane_command(args.get("command", "")),
     )
 
 
