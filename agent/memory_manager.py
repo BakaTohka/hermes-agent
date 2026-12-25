@@ -849,6 +849,9 @@ class MemoryManager:
             return
         result = json.loads(tool_result) if isinstance(tool_result, str) else tool_result
         target = str(tool_args.get("target") or "memory")
+        # living 记忆（decay / mood）是本机状态，不属于这两个常驻存储，不镜像到外部记忆服务。
+        if target not in ("memory", "user"):
+            return
         operations = tool_args.get("operations")
         batched = isinstance(operations, list) and bool(operations)
         for index, op in enumerate(operations if batched else [tool_args], start=1):

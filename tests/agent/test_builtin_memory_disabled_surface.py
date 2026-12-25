@@ -73,14 +73,15 @@ class TestBuiltinMemoryToolAvailability:
             hermes_home, memory_enabled=False, user_profile_enabled=True
         )
         definition = _memory_tool_definition()
-        assert definition["parameters"]["properties"]["target"]["enum"] == ["user"]
+        # decay / mood（living 记忆）不受这两个开关影响，始终在 target 里。
+        assert definition["parameters"]["properties"]["target"]["enum"] == ["user", "decay", "mood"]
 
     def test_tool_present_when_only_memory_enabled(self, hermes_home):
         _write_memory_config(
             hermes_home, memory_enabled=True, user_profile_enabled=False
         )
         definition = _memory_tool_definition()
-        assert definition["parameters"]["properties"]["target"]["enum"] == ["memory"]
+        assert definition["parameters"]["properties"]["target"]["enum"] == ["memory", "decay", "mood"]
 
     def test_tool_present_by_default(self, hermes_home):
         """No config file at all must not strip a working tool."""
@@ -114,7 +115,8 @@ class TestBuiltinMemoryToolAvailability:
         definition = _memory_tool_definition()
 
         assert calls == 1
-        assert definition["parameters"]["properties"]["target"]["enum"] == ["user"]
+        # decay / mood（living 记忆）不受这两个开关影响，始终在 target 里。
+        assert definition["parameters"]["properties"]["target"]["enum"] == ["user", "decay", "mood"]
 
     def test_unavailable_snapshot_cannot_survive_failed_recheck(self, monkeypatch):
         from tools import memory_tool as memory_tool_module

@@ -42,6 +42,8 @@ def get_memory_dir() -> Path:
 
 from tools.memory_tool_store import (
     ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
+from tools.living_memory import bridge as living
+from tools.living_memory.bridge import LIVING_TARGETS
 
 
 def load_on_disk_store() -> MemoryStore:
@@ -247,11 +249,32 @@ def _invalid(message: str) -> tuple[str, str]:
     return "rejected", tool_error(message, success=False)
 
 
+def _living_target(store: MemoryStore, target: str, operations: Any) -> tuple[str, str]:
+    """``target="decay"`` / ``"mood"``：交给 living 引擎（tools/living_memory/bridge.py），
+    不走 MEMORY.md / USER.md 的条目与字数预算逻辑。
+
+    只有往衰减层新增记忆（decay add）算「写记忆」，与其它记忆写入一样受 memory.write_approval
+    约束；检索强化、归档维护、生成快照和情绪余韵只是维护本机状态，不设闸。"""
+    invalid = living.validate_operations(target, operations)
+    if invalid is not None:
+        return _invalid(invalid)
+    adds = [op for op in operations if op.get("action") == "add"]
+    if target == living.DECAY and adds:
+        gated = _gate_or_stage(store, "add to fading memory", "\n".join(_batch_op_line(op) for op in adds),
+                               {"action": "living", "target": target, "operations": operations})
+        if gated is not None:
+            return "rejected", gated
+    return _applied(living.apply_living_operations(target, operations))
+
+
 def _memory_tool(action, target, content, old_text, new_text, operations, store) -> tuple[str, str]:
     """``(outcome, result_json)``: ``rejected`` when refused or held before touching the store."""
     # An omitted optional string can arrive as "" (#90468): let the new_text alias fill it.
     if not content and new_text:
         content = new_text
+    # living 记忆有自己的一套操作与校验，必须在 MEMORY.md / USER.md 的 target 校验之前分流。
+    if isinstance(target, str) and target in LIVING_TARGETS:
+        return _living_target(store, target, operations)
     target_error = _memory_target_error(store, target, operations)
     if target_error is not None:
         return "rejected", json.dumps(target_error)
@@ -359,6 +382,11 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     staged before pinning has no verifiable target, so it is refused rather than replayed by
     old_text (which could hit a newer entry the approver never saw)."""
     action, target = payload.get("action"), payload.get("target")
+    # 被 write_approval 拦下等待批准的 living 批次（见 _living_target）：批准后整批重放。
+    if target in LIVING_TARGETS:
+        if action != "living":
+            return {"success": False, "error": f"Unknown staged action '{action}' for target '{target}'."}
+        return living.apply_living_operations(target, payload.get("operations"))
     target_error = _memory_target_error(store, target, payload.get("operations"))
     if target_error is not None:
         return target_error
@@ -396,7 +424,13 @@ MEMORY_SCHEMA: dict[str, Any] = {
         "notes (environment, conventions, tool quirks, lessons).\n\n"
         "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "
         "completed-work logs, temporary TODO state (use session_search for those). Reusable "
-        "procedures belong in a skill, not memory."
+        "procedures belong in a skill, not memory.\\n\\n"
+        "LIVING (ops run in order): 'decay' = memories that fade unless recalled (shared episodes, his "
+        "preferences, promises). actions: add {content, kind?, importance?, emotion?, tags?}, recall "
+        "{content=keywords} (search and reinforce), maintain (archive faded entries), snapshot (daily "
+        "digest). Private or health facts go to 'memory', never 'decay'. 'mood' = your own lingering "
+        "feeling, in words only: set {tone, reason?, strength?}, ease, clear, read. It only colours your "
+        "tone; never report numbers or a mood panel to the user."
     ),
     # Each field is advertised once, inside operations[]. The handler still ACCEPTS the
     # top-level single-op shape (action/content/old_text) and the new_text alias: models
@@ -406,8 +440,9 @@ MEMORY_SCHEMA: dict[str, Any] = {
         "properties": {
             "target": {
                 "type": "string",
-                "enum": ["memory", "user"],
-                "description": "Which memory store: 'memory' for personal notes, 'user' for user profile."
+                "enum": ["memory", "user", "decay", "mood"],
+                "description": ("Which memory store: 'memory' for personal notes, 'user' for user profile, "
+                                "'decay' for fading memories, 'mood' for your lingering feeling.")
             },
             "operations": {
                 "type": "array",
@@ -418,11 +453,14 @@ MEMORY_SCHEMA: dict[str, Any] = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                        "action": {"type": "string",
+                                   "enum": ["add", "patch", "remove", "recall", "maintain", "snapshot",
+                                            "set", "ease", "clear", "read"]},
                         "content": {
                             "type": "string",
                             "description": ("Required for 'add' and 'patch'. For 'add', the new entry. For 'patch', "
-                                            "the text that replaces old_text; the rest of the entry is kept."),
+                                            "the text that replaces old_text; the rest of the entry is kept. For "
+                                            "decay: the memory to add, or the recall keywords."),
                         },
                         "old_text": {
                             "type": "string",
@@ -430,6 +468,25 @@ MEMORY_SCHEMA: dict[str, Any] = {
                                             "exactly this span (it must occur once in the entry); 'remove' deletes the "
                                             "whole entry. Omit for 'add'."),
                         },
+                        # 以下字段只属于 'decay' / 'mood' 两个 target；为保持 schema 扁平（Codex 后端
+                        # 拒绝 anyOf/if-then 组合），与上面三项并列声明，由描述限定各自的适用范围。
+                        "kind": {"type": "string", "enum": ["episode", "preference", "promise", "fact", "ops"],
+                                 "description": "decay add only: episode (a shared experience), preference (his likes), "
+                                                "promise, fact or ops (a chore). Default episode."},
+                        "importance": {"type": "string", "enum": ["high", "medium", "low"],
+                                       "description": "decay add only: how much it matters. Default medium."},
+                        "emotion": {"type": "string", "enum": ["high", "medium", "low"],
+                                    "description": "decay add only: how strongly it was felt; strong feelings fade "
+                                                   "slower. Default medium."},
+                        "tags": {"type": "array", "items": {"type": "string"},
+                                 "description": "decay add only: keywords that should bring it back."},
+                        "tone": {"type": "string",
+                                 "enum": ["happy", "warm", "playful", "lonely", "anxious", "upset", "calm"],
+                                 "description": "mood set only: the feeling (its default fade time depends on it)."},
+                        "reason": {"type": "string",
+                                   "description": "mood set only: why, in your own words."},
+                        "strength": {"type": "string", "enum": ["high", "medium", "low"],
+                                     "description": "mood set only. Default medium."},
                     },
                     "required": ["action"],
                     "additionalProperties": False,
@@ -454,12 +511,14 @@ def _build_memory_schema_overrides() -> dict[str, Any]:
     """Narrow the advertised target surface using the availability snapshot."""
     flags = _memory_surface_flags.get() or get_builtin_memory_store_flags()
     _memory_surface_flags.set(None)
-    targets = [t for t, on in zip(("memory", "user"), flags) if on]
+    # 内置的两个文件存储按配置裁剪；living 记忆（decay / mood）不依赖这两个开关，始终可用。
+    targets = [t for t, on in zip(("memory", "user"), flags) if on] + list(LIVING_TARGETS)
     parameters = copy.deepcopy(MEMORY_SCHEMA["parameters"])
     target_schema, description = parameters["properties"]["target"], MEMORY_SCHEMA["description"]
     target_schema["enum"] = targets
-    if narrowed := _SINGLE_TARGET_TEXT.get(tuple(targets)):
+    if narrowed := _SINGLE_TARGET_TEXT.get(tuple(targets[:2])):
         target_schema["description"], replacement = narrowed
+        target_schema["description"] += " 'decay' = fading memories, 'mood' = your lingering feeling."
         description = description.replace(
             "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
             "notes (environment, conventions, tool quirks, lessons).", replacement)
