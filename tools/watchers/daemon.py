@@ -18,8 +18,9 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 取事件（阻塞等待，零 token）-> 交给 ``reflex.decide`` 路由（至多一次无状态小模型调用）->
 反射层应答直接在频道呈现，或把需要主会话记忆的事件写一行到 ``spool``，由 gateway 唤醒主会话；
 每条上报都附上用户说出口的原文（``raw``）。本地应答过的回合只留在频道上，不攒摘要、不周期补报。
-近期对话历史按会话隔离（``qq_group:<群号>`` / ``qq_private:<QQ号>`` / ``tohka``），每个会话各留最近几条，
-QQ 的每条记录带发送者名称（``[<sender_name>] <text>``），不同群和私信之间不会串台。
+近期对话历史按会话隔离（``qq_group:<群号>`` / ``qq_private:<QQ号>`` / ``tohka``），每个会话各留最近几条。
+QQ 的每条记录带发送者昵称和 QQ 号（``[<昵称>(<QQ号>)] <正文>``），Koishi 本人写成 ``[Koishi(<昵称>,<QQ号>)]``，
+十香自己发出去的话写成 ``[十香] <正文>``——它们只进历史，绝不交给小模型判定；不同群和私信之间不会串台。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
 设计边界：没有回合预算，也没有子代理停滞监控——没有事件就不调模型；单个事件处理失败只计数并跳过，
 不会让 daemon 退出。``stop`` 即来自 ``watcher_tool`` 的 SIGTERM，daemon 随后写出 ``state: stopped`` 并退出。
@@ -30,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import sys
@@ -75,10 +77,11 @@ class WatcherDaemon:
                  decide: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
                  heartbeat_s: float = HEARTBEAT_S, sleep: Callable[[float], Any] = asyncio.sleep,
                  clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic) -> None:
-        # reflex / spool 延迟导入，避免模块加载期的循环依赖；decide、sleep、clock、mono 均可注入，便于测试替换。
-        from tools.watchers import reflex, spool
+        # reflex / spool / qq 延迟导入，避免模块加载期的循环依赖；decide、sleep、clock、mono 均可注入，便于测试替换。
+        from tools.watchers import qq, reflex, spool
         self._spool = spool
         self._reflex = reflex
+        self._qq = qq
         self.kind = kind
         self.directory = Path(directory)
         self.adapter = adapter
@@ -90,6 +93,9 @@ class WatcherDaemon:
         self._stopping = asyncio.Event()
         # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_group:123": [...], "qq_private:7": [...]}。
         self._history: dict[str, list[dict[str, Any]]] = {}
+        # last_sent.json 同步状态：每个会话键已同步到的发送时间戳，以及不再回放的时间下限。
+        self._self_synced: dict[str, float] = {}
+        self._self_sync_floor = clock() - qq.SELF_ACTIVE_WINDOW_S
         self.counters = {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
         self.last_event_at: float | None = None
         self.last_error: str | None = None
@@ -114,17 +120,22 @@ class WatcherDaemon:
         return "tohka"
 
     def _history_line(self, event: dict[str, Any]) -> str:
-        """The text kept in the history: ``[<sender_name>] <text>`` for QQ, the plain text otherwise.
+        """The text kept in the history: ``[<昵称>(<QQ号>)] <text>`` for QQ (Koishi himself as
+        ``[Koishi(<昵称>,<QQ号>)]``), ``[十香] <text>`` for what Tohka herself sent, the plain text
+        otherwise.
 
-        中文：记进历史的文本。QQ 群聊 / 私信的每条记录前加发送者名称（``[小明] 十香在吗``），小模型
-        才能分清谁在说话；其它频道没有多人对话，保持原文。
+        中文：记进历史的文本。QQ 群聊 / 私信的每条记录前加发送者昵称和 QQ 号，小模型才能分清谁在说话；
+        Koishi 本人明确标成 Koishi（昵称 + QQ 号），十香自己发的话标成 [十香]；其它频道没有多人对话，保持原文。
         """
         text = str(event.get("text") or "")
-        meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+        raw_meta = event.get("meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        if event.get("source") == self._qq.SELF_SOURCE:
+            return f"[{self._qq.SELF_NAME}] {text}" if text else ""
         if meta.get("channel") in (self._reflex.QQ_CHANNEL, self._reflex.QQ_PRIVATE_CHANNEL):
-            sender = str(meta.get("sender_name") or meta.get("user_id") or "").strip()[:40]
-            if sender:
-                return f"[{sender}] {text}"
+            speaker = self._reflex.qq_speaker(meta, "")
+            if speaker:
+                return f"[{speaker}] {text}"
         return text
 
     def _history_push(self, key: str, entry: dict[str, Any]) -> None:
@@ -139,13 +150,60 @@ class WatcherDaemon:
         lines.append(entry)
         del lines[:-self._reflex.RECENT_LINES]
 
+    def _history_push_self(self, key: str, text: Any) -> None:
+        """把十香自己发的一句话记进该会话的历史（``[十香] <正文>``），绝不触发 decide。
+
+        中文：回显和 last_sent 同步可能各报一次同一句话，所以末尾那条已经是一模一样的 [十香] 记录时
+        跳过；空文本也跳过。只写 history，不计数、不写 spool。
+        """
+        text = " ".join(str(text or "").split())[:200]
+        if not text:
+            return
+        lines = self._history.get(key) or []
+        if lines and lines[-1].get("source") == self._qq.SELF_SOURCE \
+                and lines[-1].get("text") == f"[{self._qq.SELF_NAME}] {text}":
+            return
+        self._history_push(key, {"source": self._qq.SELF_SOURCE,
+                                 "text": f"[{self._qq.SELF_NAME}] {text}", "zh": ""})
+
+    def _sync_self_messages(self, now: float | None = None) -> None:
+        """把 ``last_sent.json`` 里十香刚发出去的话补进对应会话的 history（``[十香] <正文>``）。
+
+        中文：主会话通过 watcher 工具发言时，OneBot 不一定把机器人自己的回显推回来；这里读 qq 的
+        ``last_sent.json``，把发送时间晚于该会话上次同步的记录写进 ``qq_group:<群号>`` /
+        ``qq_private:<QQ号>`` 的历史，小模型才能看到十香刚才说了什么、群友又在回什么。
+        只写 history，绝不触发 decide；文件读不到、写坏了、记录不完整都静默跳过，不影响任何一条消息。
+        """
+        now = self._clock() if now is None else now
+        try:
+            data = json.loads(self._qq.LAST_SENT_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        for key, record in data.items():
+            try:
+                ts = float(record.get("ts"))  # type: ignore[union-attr]
+                text = str(record.get("text") or "")  # type: ignore[union-attr]
+            except (AttributeError, TypeError, ValueError):
+                continue
+            # 早于 15 分钟窗口的旧记录不回放；同一个时间戳只同步一次。
+            if ts < self._self_sync_floor or ts <= self._self_synced.get(str(key), 0.0):
+                continue
+            self._self_synced[str(key)] = ts
+            session = f"qq_private:{str(key).split(':', 1)[1]}" if str(key).startswith("private:") \
+                else f"qq_group:{key}"
+            self._history_push_self(session, text)
+
     async def handle(self, event: dict[str, Any]) -> str:
-        """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"`` or ``"failed"``: never raises.
+        """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"``, ``"self"`` or ``"failed"``:
+        never raises.
 
         中文：处理单个事件并返回结果类型，绝不抛异常。要点：
         - decide 是同步的小模型调用，所以放到工作线程里执行，避免阻塞事件循环；
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
           route == "ignore" 时静默丢弃（如 QQ 群友之间的闲聊），其余一律写入 spool 上报主会话；
+        - 来源为 self（十香自己发出的消息）时只记进历史，绝不调用 decide，免得自己回复自己；
         - 来源为 error 的上报要撤下“思考中”姿势，因为频道上没有人会去应答一条错误；
         - 一条事件处理完后写一行脱敏日志。
         """
@@ -154,7 +212,17 @@ class WatcherDaemon:
         started = self._mono()
         self.last_event_at = self._clock()
         key = self._session_key(event)  # 该事件所属会话的历史键，决定带哪一段近期对话给小模型
+        if source == self._qq.SELF_SOURCE:
+            # 十香自己发的消息（回显）：只进该会话的历史，不判定、不上报、不在频道应答。
+            self._history_push_self(key, event.get("text"))
+            self.handled.append({"source": source, "outcome": "self"})
+            del self.handled[:-50]
+            _log(f"event source=self outcome=self in {self._mono() - started:.2f}s "
+                 + " ".join(f"{name}={count}" for name, count in self.counters.items()))
+            return "self"
         try:
+            # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
+            self._sync_self_messages()
             choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
             if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
                 reply = choice["reply"]

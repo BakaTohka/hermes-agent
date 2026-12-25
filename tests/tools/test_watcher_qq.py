@@ -167,19 +167,49 @@ def test_only_whitelisted_group_messages_from_other_people_become_events():
     event = qq.normalize_event(_group_frame("十香在吗", card="群名片"), _BOT, allowed)
     assert event["source"] == "chat" and event["text"] == "十香在吗" and event["priority"] == 100
     assert event["meta"] == {"channel": "qq_group", "group_id": _GROUP, "user_id": 7, "sender_name": "群名片",
-                             "message_id": 5007, "mentions_bot": False}
+                             "message_id": 5007, "mentions_bot": False, "is_owner": False}
     assert qq.normalize_event(_group_frame(nickname="昵称"), _BOT, allowed)["meta"]["sender_name"] == "昵称"
     assert qq.normalize_event(_group_frame(user=7, nickname="", card=""), _BOT, allowed)["meta"]["sender_name"] == "7"
     assert qq.normalize_event(_group_frame("x", group=_OTHER_GROUP), _BOT, allowed) is None, "another group"
-    assert qq.normalize_event(_group_frame("x", user=_BOT), _BOT, allowed) is None, "the bot's own message"
     assert qq.normalize_event({"post_type": "meta_event", "meta_event_type": "heartbeat", "status": {}}, _BOT, allowed) is None
     assert qq.normalize_event({"post_type": "message", "message_type": "private", "user_id": 7, "message": "hi",
                                "sender": {"nickname": "n"}}, _BOT, allowed)["meta"]["channel"] == "qq_private"
-    assert qq.normalize_event({"post_type": "message_sent", "message_type": "group", "group_id": _GROUP,
-                               "user_id": _BOT, "message": "me"}, _BOT, allowed) is None, "an echo of the bot"
     picture = {**_group_frame(), "message": [{"type": "image", "data": {}}]}
     assert qq.normalize_event(picture, _BOT, allowed)["text"] == "[图片]"
     assert qq.normalize_event("not a frame", _BOT, allowed) is None
+
+
+def test_koishi_is_marked_as_the_owner_by_his_qq_number(monkeypatch):
+    # 发送者 QQ 号等于 QQ_OWNER_ID（默认 3296434703）时，meta 里标 is_owner；环境变量可以覆盖这个号。
+    monkeypatch.delenv("QQ_OWNER_ID", raising=False)
+    meta = qq.normalize_event(_group_frame("在吗", user=3296434703, card="C1all0"), _BOT, {_GROUP})["meta"]
+    assert meta["is_owner"] is True and meta["sender_name"] == "C1all0"
+    assert qq.normalize_event(_group_frame("在吗", user=7), _BOT, {_GROUP})["meta"]["is_owner"] is False
+    assert qq.normalize_event(_private_frame("在吗", user=3296434703), _BOT, {_GROUP})["meta"]["is_owner"] is True
+    monkeypatch.setenv("QQ_OWNER_ID", "7")
+    assert qq.normalize_event(_group_frame("在吗", user=7), _BOT, {_GROUP})["meta"]["is_owner"] is True
+    assert qq.normalize_event(_group_frame("在吗", user=3296434703), _BOT, {_GROUP})["meta"]["is_owner"] is False
+    monkeypatch.setenv("QQ_OWNER_ID", "   ")  # 空白等于没配：回到默认的 Koishi
+    assert qq.owner_id() == "3296434703"
+
+
+def test_tohkas_own_message_becomes_a_self_event_for_the_history_only():
+    # 十香自己发的消息不再被丢掉：成为 source="self" 的事件，daemon 只记进历史，不交给小模型。
+    own = qq.normalize_event(_group_frame("我刚来", user=_BOT, nickname="TohkaBot"), _BOT, {_GROUP})
+    assert own == {"source": "self", "text": "我刚来", "priority": 0,
+                   "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": _BOT, "sender_name": "十香",
+                            "message_id": 5000 + _BOT}}
+    # post_type="message_sent" 的回显同样算十香自己的消息；群不在白名单时照样丢弃。
+    echoed = qq.normalize_event({"post_type": "message_sent", "message_type": "group", "group_id": _GROUP,
+                                 "self_id": _BOT, "user_id": _BOT, "message_id": 1,
+                                 "message": [{"type": "text", "data": {"text": "我来啦"}}]}, _BOT, {_GROUP})
+    assert (echoed["source"], echoed["text"]) == ("self", "我来啦")
+    assert qq.normalize_event(_group_frame("x", user=_BOT, group=_OTHER_GROUP), _BOT, {_GROUP}) is None
+    # 私信回显：会话是对方那个 QQ 号；看不出是发给谁时返回 None，不猜会话。
+    private = qq.normalize_event(_private_frame("在吗", user=_BOT, target_id=778899), _BOT, {_GROUP})
+    assert private == {"source": "self", "text": "在吗", "priority": 0,
+                       "meta": {"channel": "qq_private", "user_id": 778899, "sender_name": "十香", "message_id": 6000 + _BOT}}
+    assert qq.normalize_event(_private_frame("在吗", user=_BOT), _BOT, {_GROUP}) is None
 
 
 def test_the_adapter_needs_its_own_url_token_and_whitelist(monkeypatch):
@@ -214,11 +244,12 @@ def _private_frame(text: Any = "在吗", *, user: int = 7, nickname: str = "小�
 
 
 def test_private_messages_become_events_marked_qq_private_whatever_the_group_whitelist():
-    # 私聊一律成为事件：meta 只有 channel / user_id / sender_name / message_id，不套用 15 分钟窗口。
+    # 私聊一律成为事件：meta 有 channel / user_id / sender_name / message_id / is_owner，不套用 15 分钟窗口。
     event = qq.normalize_event(_private_frame("十香在吗", nickname="夜斗"), _BOT, {_GROUP})
     assert event == {"source": "chat", "text": "十香在吗", "priority": 100,
-                     "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "夜斗", "message_id": 6007}}
-    assert qq.normalize_event(_private_frame(user=_BOT), _BOT, {_GROUP}) is None, "the bot's own private message"
+                     "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "夜斗", "message_id": 6007,
+                              "is_owner": False}}
+    assert qq.normalize_event(_private_frame(user=_BOT), _BOT, {_GROUP}) is None, "an echo of a private message with no peer"
     assert qq.normalize_event(_private_frame(""), _BOT, {_GROUP}) is None, "nothing readable in it"
 
 
@@ -243,14 +274,17 @@ async def test_the_adapter_listens_with_the_bearer_token_and_never_speaks():
         adapter.start()
         await _until(lambda: adapter.connected)
         assert bot.headers == [f"Bearer {_TOKEN}"] and (adapter._self_id, adapter.bot_name) == (_BOT, "TohkaBot")
-        # 心跳、白名单外的群、机器人自己的消息都不会成为事件；白名单内的群消息带着发送者信息返回。
+        # 心跳、白名单外的群都不会成为事件；白名单内的群消息带着发送者信息返回。
         await bot.push(post_type="meta_event", meta_event_type="heartbeat", self_id=_BOT, status={})
         await bot.push(**_group_frame("别的群", group=_OTHER_GROUP))
-        await bot.push(**_group_frame("我自己", user=_BOT))
         await bot.push(**_group_frame("@我 在吗", user=8, card="小红"))
         event = await asyncio.wait_for(adapter.next_event(), 5)
         assert (event["text"], event["meta"]["sender_name"], event["meta"]["user_id"]) == ("@我 在吗", "小红", 8)
         assert event["meta"]["mentions_bot"] is False, "only an @ of the bot itself counts as a mention"
+        # 十香自己的消息回显不是被丢掉，而是成为 source="self" 的事件（daemon 只记进历史）。
+        await bot.push(**_group_frame("我自己", user=_BOT))
+        own = await asyncio.wait_for(adapter.next_event(), 5)
+        assert (own["source"], own["text"], own["meta"]["group_id"]) == ("self", "我自己", _GROUP)
 
         # 反射层的应答交到这里什么也不会发生：不发送任何帧，返回 False。
         assert await adapter.present({"ja": "なんだ？", "zh": "怎么了？", "expr": "にこ"}) is False
@@ -483,13 +517,15 @@ def test_a_failed_call_escalates_the_line_as_it_was_said():
     assert choice["context"] == "", "没有十香刚说过的话时不写“未经小模型判定”这类套话"
 
 
-def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call():
+def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call(monkeypatch):
     # QQ 私信不经小模型：上报只写发送者和 private:<QQ号>，原话由 daemon 附在 raw 里，不写套话。
+    monkeypatch.delenv("QQ_OWNER_ID", raising=False)
     calls = _Calls({"act": "ignore"})
     event = {"source": "chat", "text": "十香今晚播吗", "priority": 100,
              "meta": {"channel": "qq_private", "user_id": 3296434703, "sender_name": "C1all0", "message_id": 6007}}
     choice = reflex.decide(event, [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ私信 C1all0 (private:3296434703)", "context": "", "cue": ""}
+    assert choice == {"route": "escalate", "intent": "QQ私信 Koishi(C1all0,3296434703) (private:3296434703)",
+                      "context": "", "cue": ""}
     assert calls.requests == [], "a direct message is never a question for the small model"
     # 昵称与 QQ 号缺失时的兜底：不留空括号、不丢会话标识。
     bare = reflex.decide({"source": "chat", "text": "在吗", "priority": 100,
@@ -498,6 +534,27 @@ def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call():
     anonymous = reflex.decide({"source": "chat", "text": "在吗", "priority": 100,
                                "meta": {"channel": "qq_private"}}, [], complete=_Calls())
     assert anonymous["intent"] == "QQ私信 QQ好友"
+
+
+def test_a_group_message_from_koishi_himself_escalates_without_a_model_call(monkeypatch):
+    # Koishi 本人（QQ 3296434703）在群里说的每句话都上报，不交给小模型——他就是被误判成普通群友才被忽略的。
+    monkeypatch.delenv("QQ_OWNER_ID", raising=False)
+    calls = _Calls({"act": "ignore"})
+    choice = reflex.decide(_group_event("在干嘛", user_id=3296434703, sender_name="C1all0", is_owner=True),
+                           [], complete=calls)
+    assert choice == {"route": "escalate", "intent": "QQ群 Koishi(C1all0,3296434703) [group:20001]（Koishi 本人）说：在干嘛",
+                      "context": "", "cue": ""}
+    assert calls.requests == [], "Koishi's own line is never left to the small model"
+    # 事件没有 is_owner 标记时（旧事件 / 直接构造的事件）也能凭 QQ 号认出他。
+    plain = _group_event("在吗", user_id=3296434703, sender_name="C1all0")
+    plain["meta"].pop("is_owner", None)
+    assert reflex.decide(plain, [], complete=_Calls())["route"] == "escalate"
+    # 只有 QQ 号、或只有昵称时，标注仍然写成 Koishi(...)，不留空括号。
+    only_id = reflex.qq_speaker({"user_id": 3296434703})
+    only_name = reflex.qq_speaker({"user_id": 3296434703, "sender_name": "Koishi"})
+    assert (only_id, only_name) == ("Koishi(3296434703)", "Koishi(Koishi,3296434703)")
+    # QQ 号与昵称相同的普通群友不重复写成 7(7)。
+    assert reflex.qq_speaker({"user_id": 7, "sender_name": "7"}) == "7"
 
 
 def test_a_chat_event_from_another_channel_keeps_the_usual_routing():
@@ -531,36 +588,27 @@ def test_a_group_message_carries_tohkas_own_recent_line_inside_the_fifteen_minut
         assert event is not None and "recent_self_msg" not in event["meta"], "a broken record never costs a group message"
 
 
-def test_a_reply_to_tohkas_own_recent_line_is_escalated_as_a_reply_to_her():
-    # 十香刚发起的对话里，群友的接话上报：提示词写明她刚说过什么、要求接话一律上报，并要求 intent / context 用简体中文。
-    calls = _Calls({"act": "escalate", "intent": "回应十香刚才的招呼，说自己还没睡", "context": "十香刚在群里问了有没有人", "cue": ""})
+def test_a_reply_to_tohkas_own_recent_line_is_escalated_without_asking_the_model():
+    # 十香刚发完言的活跃窗口里，群友的接话直接上报：不调小模型，context 点明它多半是在回应她。
+    calls = _Calls({"act": "ignore"})
     event = _group_event("还没睡，在的", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
     choice = reflex.decide(event, [], complete=calls)
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001]：回应十香刚才的招呼，说自己还没睡"
-    sent = calls.requests[0][-1]["content"]
-    assert "「还没睡，有人在吗」" in sent and "大约 3 分钟" in sent, "the model is told what Tohka said and when"
-    assert "都必须上报" in sent and "简体中文" in sent
-    # 小模型调用失败时也照常上报，并在 context 里点明这句话多半是在回应十香。
-    fallback = reflex.decide(event, [], complete=_Calls(error=reflex.ReflexError("HTTP 500")))
-    assert fallback["route"] == "escalate" and "还没睡，有人在吗" in fallback["context"]
-
-
-def test_without_a_recent_line_or_once_the_topic_moved_on_the_usual_decision_stands():
-    # 平时：没带 recent_self_msg，提示词里没有“接话一律上报”的规则，小模型答 ignore 就忽略。
-    calls = _Calls({"act": "ignore"})
-    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
-    assert "特别注意" not in calls.requests[0][-1]["content"]
-    # 十香刚发过言，但小模型判定话题已明显偏离：它的 ignore 仍然生效。
-    drifted = _group_event("今晚开黑吗", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 0})
-    assert reflex.decide(drifted, [], complete=_Calls({"act": "ignore"})) == {"route": "ignore"}
-    # 不足一分钟写成“不到 1 分钟前”；标记内容为空时按平时规则。
-    sent = _Calls({"act": "ignore"})
-    reflex.decide(drifted, [], complete=sent)
-    assert "不到 1 分钟" in sent.requests[0][-1]["content"]
+    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001] 说：还没睡，在的",
+                      "context": "十香刚才在群里说：「还没睡，有人在吗」，这句多半是在回应她。", "cue": ""}
+    assert calls.requests == [], "a reply to Tohka's own line is never left to the small model"
+    # 标记里没有十香那句话（记录损坏 / 为空）时，退回平时的规则。
     empty = _group_event("x", recent_self_msg={"text": "", "minutes_ago": 1})
     calls = _Calls({"act": "ignore"})
-    reflex.decide(empty, [], complete=calls)
-    assert "特别注意" not in calls.requests[0][-1]["content"]
+    assert reflex.decide(empty, [], complete=calls) == {"route": "ignore"}
+
+
+def test_without_a_recent_line_the_usual_decision_stands():
+    # 平时：没带 recent_self_msg，提示词里写明群里有 Koishi 本人，小模型答 ignore 就忽略。
+    calls = _Calls({"act": "ignore"})
+    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
+    sent = calls.requests[0][-1]["content"]
+    assert "3296434703" in sent and "Koishi(...)" in sent, "the model is told who Koishi is"
+    assert "都不是 Koishi" not in sent, "the old rule claimed nobody in the group was Koishi"
 
 
 def test_a_group_report_without_a_sender_name_or_group_id_degrades_cleanly():
@@ -600,18 +648,74 @@ async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_name
     assert await daemon.handle(private) == "escalate"
     assert await daemon.handle({"source": "user", "text": "本地的话"}) == "escalate"
     assert await daemon.handle(_group_event("第二句")) == "ignored"
-    # 第二次在 20001 群里说话时，只带这个群自己的历史，并带发送者名称；另一个群、私聊、tohka 都看不到。
-    assert seen[-1][1] == [{"source": "chat", "text": "[小明] 十香在吗", "zh": "ignored"}]
+    # 第二次在 20001 群里说话时，只带这个群自己的历史，并带发送者昵称和 QQ 号；另一个群、私聊、tohka 都看不到。
+    assert seen[-1][1] == [{"source": "chat", "text": "[小明(7)] 十香在吗", "zh": "ignored"}]
     assert set(daemon._history) == {f"qq_group:{_GROUP}", f"qq_group:{_OTHER_GROUP}",
                                     "qq_private:3296434703", "tohka"}
-    assert daemon._history[f"qq_group:{_OTHER_GROUP}"][0]["text"] == "[小红] 另一个群的话"
-    assert daemon._history["qq_private:3296434703"][0]["text"] == "[C1all0] 私聊的话"
+    assert daemon._history[f"qq_group:{_OTHER_GROUP}"][0]["text"] == "[小红(8)] 另一个群的话"
+    assert daemon._history["qq_private:3296434703"][0]["text"] == "[Koishi(C1all0,3296434703)] 私聊的话", \
+        "Koishi 本人的昵称和 QQ 号都写进历史"
     assert daemon._history["tohka"][0]["text"] == "本地的话", "本地频道没有多人对话，保持原文"
+    # Koishi 在群里说话时同样标成 Koishi(...)，与普通群友区分开。
+    await daemon.handle(_group_event("我来啦", user_id=3296434703, sender_name="C1all0", is_owner=True))
+    assert daemon._history[f"qq_group:{_GROUP}"][-1]["text"] == "[Koishi(C1all0,3296434703)] 我来啦"
     # 每个会话只留最近 reflex.RECENT_LINES 条。
     for n in range(reflex.RECENT_LINES + 3):
         await daemon.handle(_group_event(f"第{n}句"))
     lines = daemon._history[f"qq_group:{_GROUP}"]
-    assert len(lines) == reflex.RECENT_LINES and lines[-1]["text"] == f"[小明] 第{reflex.RECENT_LINES + 2}句"
+    assert len(lines) == reflex.RECENT_LINES and lines[-1]["text"] == f"[小明(7)] 第{reflex.RECENT_LINES + 2}句"
+
+
+@pytest.mark.asyncio
+async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(tmp_path, monkeypatch):
+    # 十香自己发的消息（回显 / last_sent.json 同步）记成 [十香] 正文，不调 decide、不写 spool、不计数。
+    calls: list[dict] = []
+
+    def decide(event, recent):
+        calls.append(event)
+        return {"route": "ignore"}
+
+    class Adapter:
+        kind = "qq"
+
+        async def present(self, reply, *, pet=False) -> bool:
+            return True
+
+    path = tmp_path / "last_sent.json"
+    monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
+    daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=Adapter(), decide=decide)
+    echo = {"source": "self", "text": "我刚来", "priority": 0,
+            "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": _BOT, "sender_name": "十香"}}
+    assert await daemon.handle(echo) == "self"
+    assert calls == [] and daemon.counters == {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
+    assert not (tmp_path / "events.jsonl").exists(), "her own line wakes nobody"
+    assert daemon._history[f"qq_group:{_GROUP}"] == [{"source": "self", "text": "[十香] 我刚来", "zh": ""}]
+    # 同一句话再回显一次（或由 last_sent 同步补上）不重复记。
+    assert await daemon.handle(dict(echo)) == "self"
+    assert len(daemon._history[f"qq_group:{_GROUP}"]) == 1
+
+    # 主会话发消息后 last_sent.json 更新：下一群友的消息判定前先把十香的话补进该会话历史。
+    now = time.time()
+    path.write_text(json.dumps({str(_GROUP): {"ts": now, "text": "大伙好，我负责吃面包"},
+                                "private:778899": {"ts": now, "text": "在吗"}}, ensure_ascii=False), encoding="utf-8")
+    await daemon.handle(_group_event("在的"))
+    assert calls and calls[-1]["text"] == "在的"
+    # 带给小模型的历史：十香那句话在前，群友的接话在后；私聊的历史另存，互不串台。
+    assert [line["text"] for line in daemon._history[f"qq_group:{_GROUP}"]] == ["[十香] 我刚来", "[十香] 大伙好，我负责吃面包",
+                                                                                "[小明(7)] 在的"]
+    assert daemon._history["qq_private:778899"][0]["text"] == "[十香] 在吗"
+    # 同一条记录不会反复同步；太旧的记录（超过 15 分钟窗口）不回放。
+    await daemon.handle(_group_event("第二句"))
+    assert [line["text"] for line in daemon._history[f"qq_group:{_GROUP}"]].count("[十香] 大伙好，我负责吃面包") == 1
+    path.write_text(json.dumps({str(_GROUP): {"ts": now - qq.SELF_ACTIVE_WINDOW_S - 60, "text": "很久以前"}}, ensure_ascii=False),
+                    encoding="utf-8")
+    daemon._sync_self_messages(now)
+    assert not any("很久以前" in line["text"] for line in daemon._history.get(f"qq_group:{_GROUP}", []))
+    # 文件读不到 / 写坏了都不影响正常判定。
+    path.write_text("{not json", encoding="utf-8")
+    daemon._sync_self_messages(now)
+    path.unlink()
+    daemon._sync_self_messages(now)
 
 
 # ── the daemon ─────────────────────────────────────────────────────────────────

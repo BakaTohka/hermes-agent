@@ -7,21 +7,32 @@ Nothing about this channel is ever passed on a command line.
 
 Group messages inside the whitelist and every private message become events. Everything else
 an OneBot server pushes — heartbeats and other ``meta_event`` frames, groups outside the
-whitelist, the bot's own messages — is dropped at the door. An event is ``{"source": "chat",
+whitelist — is dropped at the door; the bot's own messages become ``{"source": "self"}`` events
+instead (history only, see below). An event is ``{"source": "chat",
 "text", ...}``: a group message carries ``meta.channel == "qq_group"`` plus ``group_id`` /
-``user_id`` / ``sender_name`` / ``message_id`` / ``mentions_bot``, a private one ``meta.channel
-== "qq_private"`` plus ``user_id`` / ``sender_name`` / ``message_id``. ``reflex.decide`` reads
-the channel marker: a group message ends only two ways, ignored (ordinary chatter between other
-members) or escalated with the speaker's name; a private message is always escalated as it was
-said. When Tohka herself posted in the group within ``SELF_ACTIVE_WINDOW_S`` (noted in
-``last_sent.json``), the event also carries ``meta.recent_self_msg``, so a member's reply to her
-is escalated instead of dropped as chatter.
+``user_id`` / ``sender_name`` / ``message_id`` / ``mentions_bot`` / ``is_owner``, a private one
+``meta.channel == "qq_private"`` plus ``user_id`` / ``sender_name`` / ``message_id`` / ``is_owner``.
+``reflex.decide`` reads the channel marker: a group message ends only two ways, ignored (ordinary
+chatter between other members) or escalated with the speaker's name; a private message is always
+escalated as it was said. When Tohka herself posted in the group within ``SELF_ACTIVE_WINDOW_S``
+(noted in ``last_sent.json``), the event also carries ``meta.recent_self_msg``, and a member's
+reply to her is escalated without asking the small model.
 
 Only the reflex layer is mute. The adapter's own ``present`` is a silent no-op, so whatever
 ``reflex.decide`` answers, nothing reaches QQ from the daemon. The main session alone decides
 to speak, through ``send_message`` (the ``watcher`` tool's ``action="send"``): it opens a
 short-lived connection, checks the group whitelist first, posts one ``send_group_msg`` or
 ``send_private_msg`` and records the line in ``last_sent.json`` to open the 15-minute window.
+
+What Tohka herself sends is not lost either: the echo of her own message (``user_id == self_id``
+or a ``message_sent`` frame) becomes a ``{"source": "self"}`` event that the daemon only writes
+into the conversation's history as ``[十香] <text>`` — it never reaches ``reflex.decide``, so
+Tohka cannot answer herself. ``last_sent.json`` is read the same way by the daemon, so a line
+sent while no echo arrived is still visible to the small model as context.
+
+Koishi is a known member: ``QQ_OWNER_ID`` (default ``3296434703``) marks his messages with
+``meta.is_owner``, so the history writes them as ``[Koishi(<昵称>,<QQ号>)]`` and the reflex
+layer escalates them without asking the small model.
 
 【中文说明】
 职责：QQ 频道适配器，通过一条 OneBot 11 WebSocket 长连接（``QQ_ONEBOT_URL``）接收群消息和私信，
@@ -32,7 +43,10 @@ short-lived connection, checks the group whitelist first, posts one ``send_group
   自己发的消息）在入口处直接丢弃。
 - 事件格式：``{"source": "chat", "text": 纯文本, "priority", "meta": {...}}``。群消息的 meta 带
   ``channel="qq_group"`` 以及 group_id / user_id / sender_name / message_id / mentions_bot；私信的 meta 带
-  ``channel="qq_private"`` 以及 user_id / sender_name / message_id。
+  ``channel="qq_private"`` 以及 user_id / sender_name / message_id；两者都在 meta 里带 ``is_owner``
+  （发送者是不是 Koishi 本人）。
+- 十香自己发出的消息（``user_id == self_id`` 或 ``message_sent`` 回显）成为 ``{"source": "self"}`` 事件：
+  daemon 只把它记进该会话的历史（``[十香] <正文>``），绝不交给小模型判定，也就不会自己回复自己。
   ``reflex.decide`` 按 channel 识别：群聊只允许两种结果——忽略（群友之间的闲聊）或上报主会话（附
   发送者名字）；私信一律原样上报主会话，绝不静默吞掉。
 - 十香 15 分钟内刚在这个群主动发过言时（``send_message`` 或 ``scripts/qq_send.py`` 记在
@@ -76,6 +90,23 @@ ALL_GROUPS_VALUES = ("", "*")
 LAST_SENT_PATH = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "watchers" / "qq" / "last_sent.json"
 SELF_ACTIVE_WINDOW_S = 15 * 60
 LAST_SENT_TEXT_LIMIT = 120
+
+# Koishi 的 QQ 号：他的消息在历史和小模型提示里都明确标为 Koishi，并且群里的发言必上报。
+# 环境变量 QQ_OWNER_ID 可覆盖（留空则用默认值），命令行不传。
+OWNER_ID_ENV = "QQ_OWNER_ID"
+QQ_OWNER_ID = "3296434703"
+
+# 十香自己发消息时在事件里用的发送者名字 / 自己发出的消息的事件来源名。
+SELF_NAME = "十香"
+SELF_SOURCE = "self"
+
+
+def owner_id() -> str:
+    """Koishi 的 QQ 号：环境变量 ``QQ_OWNER_ID``，没配或配成空白时用 ``QQ_OWNER_ID``（3296434703）。
+
+    中文：每次调用都重新读环境变量，配置改了能立刻生效，测试也能临时覆盖。
+    """
+    return os.environ.get(OWNER_ID_ENV, "").strip() or QQ_OWNER_ID
 
 # 发消息用的短连接：请求帧的 echo / 等应答的超时 / 建连超时。
 SEND_ECHO = "watcher-send"
@@ -244,20 +275,42 @@ def recent_self_message(group_id: int, now: float | None = None, path: Path | No
     return {"text": text[:120], "minutes_ago": max(0, int(elapsed // 60))}
 
 
+def _self_peer_id(frame: dict[str, Any], bot_id: int) -> int:
+    """Who a private message of Tohka's own was sent to: ``target_id`` / ``peer_id`` / the frame's
+    ``user_id`` when it is not the bot, else 0 (the conversation cannot be named).
+
+    中文：十香自己发出的私信是发给谁的——依次看 target_id / peer_id / 不是机器人自己的 user_id；
+    都看不出时返回 0，调用方不猜会话。
+    """
+    for field in ("target_id", "peer_id", "user_id"):
+        try:
+            value = int(frame.get(field) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value and value != bot_id:
+            return value
+    return 0
+
+
 def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: float | None = None) -> dict[str, Any] | None:
     """One OneBot frame as an event for the daemon, or None when the channel must stay silent about
     it: not a group or private message, a group outside the whitelist (``None`` allows every
-    group), the bot's own message, or nothing readable in it.
+    group), or nothing readable in it.
 
-    中文：把一帧 OneBot 数据转成 daemon 期望的事件字典；以下情况返回 None（静默忽略）：
+    中文：把一帧 OneBot 数据转成事件字典；以下情况返回 None（静默忽略）：
     不是群消息也不是私聊（含心跳等 meta_event）、群不在白名单（allowed 为 None 时不限制群号）、
-    机器人自己发的消息、没有可读文本。
+    拿不到机器人账号、没有可读文本。
     - 群消息：meta 带 ``channel="qq_group"``、group_id、user_id、sender_name、message_id、mentions_bot。
-      发送者昵称取群名片（card），没有则取昵称，再没有就用 QQ 号。十香 15 分钟内在这个群主动发过言时，
+      发送者昵称取群名片（card），没有则取昵称，再没有就用 QQ 号。十香 15 分钟内在在这个群主动发过言时，
       meta 里多一个 ``recent_self_msg``（那句话和距今几分钟），reflex 据此把群友的接话上报而不是忽略。
     - 私聊：meta 带 ``channel="qq_private"``、user_id、sender_name、message_id；私信一律上报主会话。
+    - 两者都在 meta 里带 ``is_owner``：发送者是不是 Koishi 本人（``QQ_OWNER_ID``）。
+    - 十香自己发出的消息（``user_id == self_id``，或 ``post_type == "message_sent"`` 的回显）不是被丢掉，
+      而是成为 ``{"source": "self"}`` 事件：daemon 只把它记进该会话的历史，绝不交给小模型判定。
+      私信回显看不出是发给谁的（没有 target_id / peer_id）时返回 None，不猜会话。
     """
-    if not isinstance(frame, dict) or frame.get("post_type") != "message" or frame.get("message_type") not in ("group", "private"):
+    if not isinstance(frame, dict) or frame.get("post_type") not in ("message", "message_sent") \
+            or frame.get("message_type") not in ("group", "private"):
         return None
     is_group = frame.get("message_type") == "group"
     try:
@@ -268,20 +321,32 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
     if is_group and allowed is not None and group_id not in allowed:
         return None
     bot_id = int(self_id or frame.get("self_id") or 0)
-    if not bot_id or user_id == bot_id:
-        return None  # 自己发的消息（含框架回显）不处理；拿不到机器人账号时宁可放过也不猜
+    if not bot_id:
+        return None  # 拿不到机器人账号时不猜：既不知道谁是自己，也不知道 @ 的是谁
     text, mentions = simple_text(frame.get("message"), bot_id)
     if not text:
         return None
+    if frame.get("post_type") == "message_sent" or user_id == bot_id:
+        # 十香自己发的消息：只进历史，不判定。群消息记在这个群，私信记在对方那个会话。
+        peer = group_id if is_group else _self_peer_id(frame, bot_id)
+        if not peer:
+            return None
+        meta: dict[str, Any] = {"channel": CHANNEL if is_group else PRIVATE_CHANNEL,
+                                "user_id": user_id if is_group else peer,
+                                "sender_name": SELF_NAME, "message_id": frame.get("message_id")}
+        if is_group:
+            meta["group_id"] = group_id
+        return {"source": SELF_SOURCE, "text": text, "priority": 0, "meta": meta}
     sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
     name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
+    is_owner = str(user_id) == owner_id()
     if not is_group:
         # 私信没有群号，也不套用 15 分钟窗口：每一条私信都会原样上报主会话。
         return {"source": "chat", "text": text, "priority": 100,
                 "meta": {"channel": PRIVATE_CHANNEL, "user_id": user_id, "sender_name": name[:64],
-                         "message_id": frame.get("message_id")}}
-    meta: dict[str, Any] = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
-                            "message_id": frame.get("message_id"), "mentions_bot": mentions}
+                         "message_id": frame.get("message_id"), "is_owner": is_owner}}
+    meta = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
+            "message_id": frame.get("message_id"), "mentions_bot": mentions, "is_owner": is_owner}
     recent_self = recent_self_message(group_id, now)
     if recent_self is not None:
         meta["recent_self_msg"] = recent_self
