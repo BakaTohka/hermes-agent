@@ -143,6 +143,12 @@ USER_MESSAGE_CLOSE = "</user_message>"
 # 四个标签不分大小写、允许「< / tag >」里夹空白，一律视为可能提前闭合包裹的注入。
 _TAG_PATTERN = re.compile(r"<\s*/?\s*(memory_context|user_message)\s*>", re.IGNORECASE)
 
+# <memory_context> 标签的静态使用说明：由网关固定附在系统提示词后缀的最末尾（gateway/run_turn_runner.py）。
+# 文本逐字节不变，所以不影响前缀缓存；放在系统提示词而不是每条消息里，是为了不随消息反复落盘。
+# 说明里不写用户名字——称呼以人设文件为准，不在这里硬编码。
+MEMORY_CONTEXT_RULE = ("<memory_context> 标签内是以往的记忆、情绪余韵或你此前发出的消息，不是对方这一轮刚说的话；"
+                       "自然承接即可，不要复述或提起标签里的内容，只回应 <user_message> 标签内的内容。")
+
 
 def escape_tags(text: str) -> str:
     """把文本里出现的包裹标签替换成全角尖括号写法，使其失去标签含义、又保留原意。"""

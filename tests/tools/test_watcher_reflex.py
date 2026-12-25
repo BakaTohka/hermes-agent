@@ -134,6 +134,35 @@ def test_the_filter_is_told_to_report_to_the_main_session_in_simplified_chinese(
     assert instruction.count("Simplified Chinese (简体中文)") == 2, "both the intent and the context field"
 
 
+def test_rule_based_reports_are_written_in_simplified_chinese():
+    """规则路径写死的上报文案（急停、其它来源、状态变化、小模型不可用的兜底）一律是简体中文：
+    主会话靠这几行被唤醒，不能中英混杂；用户原话与来源名保持原样。"""
+    import re
+
+    def fixed_text(choice: dict, *keep: str) -> str:
+        # 去掉原样带上的用户原话 / 事件文本后，剩下的应是我们自己写的文案。
+        text = " ".join(str(choice[k]) for k in ("intent", "context"))
+        for piece in keep:
+            text = text.replace(piece, "")
+        return text
+
+    kill = reflex.decide(_event("system", "[系统急停] Ctrl+Shift+Backspace"), [], complete=_Calls(error=reflex.ReflexError("x")))
+    assert "系统急停" in kill["intent"] and not re.search(r"[A-Za-z]{3,}", fixed_text(kill, "Ctrl+Shift+Backspace"))
+
+    other = reflex.decide(_event("error", "unauthorized_4401"), [], complete=_Calls(error=reflex.ReflexError("x")))
+    assert other["intent"].startswith("error 事件：unauthorized_4401")
+
+    state = reflex.decide(_event("user", "我要出门了，朋友在等"), [], complete=_Calls(error=reflex.ReflexError("x")))
+    assert state["intent"].startswith("对方说：我要出门了，朋友在等") and "变动" in state["intent"]
+    assert "状态" in state["context"] and not re.search(r"[A-Za-z]{3,}", fixed_text(state, "我要出门了，朋友在等"))
+
+    fallback = reflex.decide(_event("user", "帮我查一下明天的天气"), [], complete=_Calls(error=reflex.ReflexError("x")))
+    assert fallback["intent"] == "对方说：帮我查一下明天的天气"
+    assert "小模型不可用" in fallback["context"]
+    for choice in (kill, state, fallback):
+        assert "Listener said" not in json.dumps(choice, ensure_ascii=False), "旧的英文文案不再出现"
+
+
 def test_system_and_chat_events_without_a_model_answer():
     calls = _Calls(error=reflex.ReflexError("HTTP 500"))
     assert reflex.decide(_event("system", "[系统急停] Ctrl+Shift+Backspace"), [], complete=calls)["route"] == "escalate"

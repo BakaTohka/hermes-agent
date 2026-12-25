@@ -147,6 +147,15 @@ def _wrap_turn_message(message: str, *memory_parts: Optional[str]) -> str:
     if wrapped:
         return wrapped
     return "\n\n".join(p for p in (*memory_parts, message) if p)
+
+
+def _living_memory_context_rule() -> str:
+    """取 ``<memory_context>`` 标签的静态使用说明；模块导入出错时返回空串，聊天照常进行。"""
+    try:
+        from tools.living_memory.inject import MEMORY_CONTEXT_RULE
+        return MEMORY_CONTEXT_RULE
+    except Exception:
+        return ""
 # living-memory-inject: end
 
 
@@ -1495,6 +1504,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         snapshot = _living_memory_part("snapshot_suffix")
         if snapshot:
             combined = (combined + "\n\n" + snapshot).strip() if combined else snapshot
+        # <memory_context> 标签的静态使用说明固定附在最后：它逐字节不变，不会让前缀缓存失效；
+        # 而且必须在每轮都在——消息里什么时候出现这个标签取决于当轮有没有余韵/主动消息，不能随消息附带。
+        rule = _living_memory_context_rule()
+        if rule:
+            combined = (combined + "\n\n" + rule).strip() if combined else rule
         return combined
 
     def _append_auto_media_tags(self, final_response: str, result, agent_history, history_media_paths) -> str:

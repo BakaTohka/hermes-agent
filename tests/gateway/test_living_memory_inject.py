@@ -4,7 +4,9 @@
 - 严格 XML 包裹：本轮有情绪余韵和/或主动消息历史时，它们包进 ``<memory_context>``、用户原话包进
   ``<user_message>``；没有任何注入时用户原话不动。包裹后的整段消息随该条消息原样落盘；
 - 每日快照：追加在系统提示词末尾（ephemeral 后缀），不进任何消息，会话记录不膨胀；
-- 没有内容或读取出错时，三处都不追加任何东西。
+- <memory_context> 标签的静态使用说明：每轮都固定附在系统提示词后缀的最末尾（文本不变，不破前缀缓存），
+  不写进任何消息，也不硬编码用户名字；
+- 没有内容或读取出错时，余韵、主动消息历史、快照都不追加任何东西（静态说明除外）。
 
 全部使用临时数据目录（LIVING_MEMORY_DIR），不触碰真实的 living_memory 数据。
 """
@@ -22,6 +24,12 @@ SNAPSHOT = ("<!-- living-memory snapshot | generated_at: 2026-12-25T22:09:15+08:
             "# 十香的常驻记忆（2026-12-25）\n\n## 最近该记得的（择要）\n\n- 【约定】拉钩说好每年一起过平安夜\n")
 # 只有 Koishi 的 Telegram 私聊会附带主动消息历史；测试里用同一种后缀的会话键。
 PROACTIVE_KEY = "telegram:dm:5901703548"
+
+
+def _rule() -> str:
+    from tools.living_memory.inject import MEMORY_CONTEXT_RULE
+    return MEMORY_CONTEXT_RULE
+
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +57,12 @@ def _turn(message="今天过得怎么样", session_key="k1", **extra):
     turn = TurnRunner(runner, ctx)
     turn._prepend_pending_note = lambda _attr: None
     return turn, ctx
+
+
+# 系统提示词后缀的固定部分：平台说明 + <memory_context> 标签的静态使用说明（没有快照时的全部内容）。
+def _platform_suffix() -> str:
+    from tools.living_memory.inject import MEMORY_CONTEXT_RULE
+    return "平台说明\n\n" + MEMORY_CONTEXT_RULE
 
 
 def _set_mood(data_dir, tone="lonely", reason="他去晚自习了"):
@@ -202,12 +216,12 @@ def test_proactive_history_is_only_attached_to_the_koishi_dm(data_dir, tmp_path,
 
 def test_the_snapshot_is_appended_to_the_system_prompt_suffix_once(data_dir):
     turn, _ctx = _turn()
-    assert turn._combined_ephemeral_prompt() == "平台说明", "没有快照时系统提示词后缀不变"
+    assert turn._combined_ephemeral_prompt() == _platform_suffix(), "没有快照时只剩平台说明和标签的静态说明"
 
     (data_dir / "snapshot.md").write_text(SNAPSHOT, encoding="utf-8")
     suffix = turn._combined_ephemeral_prompt()
     assert suffix.startswith("平台说明\n\n")
-    assert suffix.endswith("拉钩说好每年一起过平安夜")
+    assert suffix.endswith("拉钩说好每年一起过平安夜\n\n" + _rule()), "静态说明排在快照之后，固定在最末尾"
     assert "generated_at" not in suffix and "<!--" not in suffix
     # 连续多轮取到的文本逐字节相同：当天前缀稳定，缓存照常命中；快照不进任何消息。
     assert turn._combined_ephemeral_prompt() == suffix
@@ -221,7 +235,20 @@ def test_a_placeholder_only_snapshot_adds_nothing(data_dir):
         "<!-- living-memory snapshot | generated_at: x -->\n# 十香的常驻记忆\n\n## 最近该记得的（择要）\n\n（暂时没有）\n",
         encoding="utf-8")
     turn, _ctx = _turn()
-    assert turn._combined_ephemeral_prompt() == "平台说明"
+    assert turn._combined_ephemeral_prompt() == _platform_suffix()
+
+
+def test_the_static_rule_for_the_memory_context_tag_is_the_same_on_every_turn():
+    """静态说明每轮逐字节相同、不进任何消息、不含用户名字：系统提示词稳定，前缀缓存才不会被打破。"""
+    turn, ctx = _turn()
+    rule = _rule()
+    assert "<memory_context>" in rule and "<user_message>" in rule
+    assert "不是" in rule and "只回应" in rule, "说清楚标签里不是本轮的话，并只回应 user_message"
+    assert "Koishi" not in rule and "コイシ" not in rule, "称呼以人设文件为准，不硬编码"
+    first = turn._combined_ephemeral_prompt()
+    assert first.endswith(rule) and turn._combined_ephemeral_prompt() == first
+    turn._prepare_turn_message([])
+    assert "<memory_context>" not in ctx.message, "说明只在系统提示词里，消息保持干净"
 
 
 # ---------- 降级 ----------
@@ -238,7 +265,7 @@ def test_a_failing_reader_never_breaks_the_turn(data_dir, monkeypatch):
     turn, ctx = _turn()
     persist, _ts = turn._prepare_turn_message([])
     assert ctx.message == "今天过得怎么样" and persist is None
-    assert turn._combined_ephemeral_prompt() == "平台说明"
+    assert turn._combined_ephemeral_prompt() == _platform_suffix()
 
 
 def test_a_failing_wrapper_falls_back_to_plain_concatenation(data_dir, tmp_path, monkeypatch):

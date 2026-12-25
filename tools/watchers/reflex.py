@@ -341,10 +341,11 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     recent = list(recent or [])
     call: Callable[..., dict[str, Any]] = complete_json if complete is None else complete
     source = str(event.get("source") or "")
-    # 急停优先级最高：不调模型，直接上报。
+    # 急停优先级最高：不调模型，直接上报。本函数里规则路径写死的上报文案一律用简体中文——
+    # 主会话靠这几行被唤醒，口径要与小模型上报的保持一致：都是简体中文。
     if is_kill_switch(event):
-        return {"route": "escalate", "intent": "System emergency stop arrived on the channel; stop every "
-                "in-flight desktop/avatar action.", "context": "", "cue": ""}
+        return {"route": "escalate", "intent": "频道收到系统急停：立即停止所有进行中的桌面/立绘操作。",
+                "context": "", "cue": ""}
     # pet / idle 事件一定由反射层应答：模型调用失败（或没有日文台词）就用规则台词。
     if source in ("pet", "idle"):
         try:
@@ -363,14 +364,14 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
         return {"route": "reflex", "reply": canned_reply(event)}
     # 其它来源（error、system 等）在频道上没有可应答的对象，一律上报。
     if source not in ("user", "chat"):
-        return {"route": "escalate", "intent": f"{source or 'system'} event: {_clean(event.get('text'), 200)}",
+        return {"route": "escalate", "intent": f"{source or 'system'} 事件：{_clean(event.get('text'), 200)}",
                 "context": "", "cue": ""}
     # 状态、行程、情绪的变动直接上报，不交给小模型判定，更不会被当成寒暄在本地应答。
     if is_state_change(event.get("text")):
         return {"route": "escalate",
-                "intent": f"Listener said: {_clean(event.get('text'), 200)} (a change of state, plan or mood)",
-                "context": "Routed here without a reflex call: the line sounds like a change in the "
-                           "listener's state, plans or mood.", "cue": ""}
+                "intent": f"对方说：{_clean(event.get('text'), 200)}（状态、行程或情绪有变动）",
+                "context": "这句话像是在说对方的状态、行程或情绪有了变化，未经小模型判定，直接上报。",
+                "cue": ""}
     # 默认上报：只有毫无内容的话（语气词、杂音、单纯的“在吗”）才由反射层自己应答。
     instruction = (
         "Decide whether this line carries any content. Answer it yourself ONLY when it means nothing: "
@@ -397,8 +398,8 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     except ReflexError:
         pass
     # The listener spoke and nobody answered: the main session must, uns summarized.
-    return {"route": "escalate", "intent": f"Listener said: {_clean(event.get('text'), 200)}",
-            "context": "The reflex filter was unavailable, so this was not summarized.", "cue": ""}
+    return {"route": "escalate", "intent": f"对方说：{_clean(event.get('text'), 200)}",
+            "context": "小模型不可用，这句话未经总结，原样上报。", "cue": ""}
 
 
 def endpoint_summary(endpoint: dict[str, Any] | None = None) -> dict[str, Any]:
