@@ -364,9 +364,12 @@ WATCHER_EVENT_DISPLAY_TEXT = "Watcher event"
 
 def format_watcher_event(evt: dict) -> str:
     """One line for a watcher daemon's report (``tools/watchers``): the channel and what the main
-    session needs to answer it. Nothing else — no task header, no dispatch time, no transcript
-    path: the daemon that wrote it is still listening, there is nothing to resume or re-dispatch."""
-    payload = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue") if str(evt.get(key) or "").strip()}
+    session needs to answer it. ``raw`` is what the listener said, word for word, next to the
+    small model's ``intent`` / ``context``. Nothing else — no task header, no dispatch time, no
+    transcript path: the daemon that wrote it is still listening, there is nothing to resume or
+    re-dispatch."""
+    payload = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue", "raw")
+               if str(evt.get(key) or "").strip()}
     return f"[WATCHER {evt.get('kind') or 'unknown'}] " + json.dumps(payload, ensure_ascii=False)
 
 

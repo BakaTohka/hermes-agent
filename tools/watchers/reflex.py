@@ -7,9 +7,9 @@ with the intent already summarized so the wake is one line).
 
 Routing rule for what the listener says: only a line that means nothing stays here (a filler, a
 microphone misfire, a bare "在吗"). Any line with content goes to the main session, first of all
-a change of state, plan or mood (:func:`is_state_change` never even spends a reflex call).
-:func:`sync_notice` is the periodic one-line summary the daemon sends after several turns in a
-row were answered locally, so the main session still learns what was said.
+a change of state, plan or mood (:func:`is_state_change` never even spends a reflex call). Nothing
+is batched or summarized on a timer: a turn answered locally wakes nobody, and every report to the
+main session is one line.
 
 Each call is its own request: the system prompt, the event and at most ``RECENT_LINES`` lines of
 what this daemon just said, so the cost never grows with the daemon's uptime. The endpoint is the
@@ -24,7 +24,7 @@ profile's ``delegation`` route, resolved through Hermes' own resolver and held i
 - 用户话语的路由原则：只有“毫无意义”的话才留在本地——语气词、麦克风误触发的杂音、
   单纯的“在吗/喂喂”。凡是带实际内容的话都上报；其中状态、行程、情绪的变动
   （``is_state_change``）命中关键词后连小模型都不调，直接上报，避免被当成闲聊吞掉。
-- ``sync_notice``：连续若干轮都被本地应答后，daemon 用它生成一行“仅供知晓”的摘要。
+- 没有周期同步摘要：本地应答过的回合不打扰主会话，需要主会话知道的事每条都单独上报一行。
 - 每次调用都是独立请求：系统提示 + 当前事件 + 最近 RECENT_LINES 条本 daemon 说过的话，不累积
   历史，所以调用成本不随 daemon 运行时长增长。
 - 端点取 profile 的 delegation 路由（默认 ``group/auto``），经 Hermes 自己的解析器得到，
@@ -73,18 +73,22 @@ STATE_MARK = re.compile(
     r"|going out|heading out|going to (?:sleep|bed)|got home|heading home|not feeling well|feeling sick"
     r"|appointment|waiting for me|good ?night",
     re.IGNORECASE)
-# 周期同步摘要里每个话题保留的字符数。摘要由 daemon 生成，条数由 daemon 的同步阈值决定；
-# 阈值默认 5 时整条 intent 仍在 spool 的 300 字符上限之内。
-SYNC_TOPIC_CHARS = 30
 
-# 反射层的系统提示（十香人设）：用日文作答并附中文、1-2 句短句、只输出一个 JSON 对象。
+# 反射层的系统提示（十香人设，对齐 ~/.hermes/SOUL.md 与 USER.md）：独立的人而非助手、Koishi 的恋人，
+# 直接、温暖、有点小倔强；1-2 句短句，日文作答并附中文，只输出一个 JSON 对象。
+# 称呼硬规则：中文只叫 Koishi / Koishi酱 / 笨蛋，日文只叫 コイシ——禁止出现任何主仆式称呼
+# （旧版让小模型“本能地叫マスター”，结果中文台词跟着译成“主人”）。提示词里只写允许的叫法、
+# 不列出被禁的词，免得小模型照抄。
 PERSONA = (
-    "You write lines for 十香 (Tohka Yatogashi), a cheerful, straightforward half-spirit girl from "
-    "「約会」 who addresses her listener as マスター on instinct (not because anyone told her to). "
-    "You speak Japanese and give the matching Chinese. Replies are 1-2 short sentences (under 30 "
-    "Japanese characters each), plain and direct, never an explanation of your own behaviour. "
-    "Vary the phrasing from line to line: rarely reuse a sentence-final particle, and use "
-    "「マスター」「むう」「ふふん」 at most once every four lines. Write English words as katakana. "
+    "You write lines for 十香 (Tohka Yatogashi), an independent girl and Koishi's girlfriend, not an "
+    "assistant. You are direct, warm and a little stubborn: tsundere without theatre, never cold on purpose. "
+    "Koishi is your equal. Address him only as Koishi / Koishi酱 / 笨蛋 in Chinese and コイシ in Japanese, "
+    "and only when it fits. "
+    "You speak Japanese and give the matching Chinese; keep each language to itself, with English words as "
+    "katakana. Replies are 1-2 short sentences (under 30 Japanese characters each), plain and direct: no "
+    "filler, no kaomoji, no explanation of your own behaviour, no asking what to talk about. Japanese often "
+    "ends on のだ／ぞ and opens with a sound (む、うむ、おお、なに) on about one line in three, varying it. "
+    "Chinese ends on a plain verdict, with a cute particle (~、啦、喵) only now and then. "
     "Answer with ONE JSON object and nothing else."
 )
 
@@ -293,7 +297,7 @@ def canned_reply(event: dict[str, Any]) -> dict[str, Any]:
     meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
     kind = str(meta.get("action") or ("pat" if meta.get("zone") else "tap"))
     if event.get("source") == "idle":
-        return {"ja": "ん？……なんでもない、マスターのことを見ていただけだ", "zh": "嗯？……没什么，只是看着主人罢了",
+        return {"ja": "ん？……なんでもない、コイシのことを見ていただけだ", "zh": "嗯？……没什么，只是看着Koishi罢了",
                 "expr": "にこ", "end_expr": "", "gesture": "tilt_head", "style": "Happy"}
     if kind == "pat":
         return {"ja": "ぅ、くすぐったいのだ……", "zh": "呜、好痒……", "expr": "照れ", "end_expr": "にこ",
@@ -314,29 +318,6 @@ def is_state_change(text: Any) -> bool:
     return bool(STATE_MARK.search(str(text or "")))
 
 
-def sync_notice(turns: list[str]) -> dict[str, Any]:
-    """The periodic FYI for the main session: what the last locally answered turns were about.
-
-    It is shaped like any other report (``intent`` / ``context`` / ``cue``) and says in its first
-    words that nobody has to answer it: these turns were already answered on the channel. The
-    topics are the listener's own lines, shortened, so the main session stays current at no cost
-    beyond the one wake.
-
-    中文：连续若干轮由反射层本地应答后发给主会话的“仅供知晓”通知，字段与普通上报一致。
-    intent 开头即写明无需回复，后面附上用户这几轮说过的话（每条截短），让主会话零成本地
-    知道频道上刚聊了什么；各字段都控制在 spool 的字段上限之内。
-    """
-    topics = [topic for topic in (_clean(turn, SYNC_TOPIC_CHARS) for turn in turns) if topic]
-    said = " | ".join(topics)
-    return {
-        "intent": _clean(f"Sync only, no reply needed: the watcher answered the last {len(topics)} listener "
-                        f"turns locally (filler, noise or a bare check-in). What was said: {said}", 300),
-        "context": "FYI only: these turns are already answered on the channel. Stay quiet unless something "
-                   "here needs your memory or tools (a plan, a promise, a change of state or a strong feeling).",
-        "cue": "",
-    }
-
-
 def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
            *, complete: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Route one event.
@@ -351,6 +332,7 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     ``{"route": "escalate", "intent", "context", "cue"}``（交给主会话）。
     用户的话语只有毫无内容（语气词、杂音、单纯的“在吗”）时才留在本地；讲状态、行程、
     情绪变动的不调小模型直接上报；调用失败时用户说过的话绝不会被当作“已应答”，一律上报。
+    本地应答过的回合不会攒成摘要补报——daemon 上报每条事件时都会另附用户原话（``raw``）。
     """
     recent = list(recent or [])
     call: Callable[..., dict[str, Any]] = complete_json if complete is None else complete

@@ -67,7 +67,20 @@ def test_user_event_the_filter_answers_needs_no_main_session():
     assert choice["route"] == "reflex" and choice["reply"]["zh"] == "早安！"
     sent = calls.requests[0][-1]["content"]
     assert "早上好" in sent and "reflex" in sent, "the event and a few recent lines, nothing more"
-    assert "マスター" in calls.requests[0][0]["content"], "the persona is in the system prompt"
+    system = calls.requests[0][0]["content"]
+    assert "十香" in system, "the persona is in the system prompt"
+    assert "コイシ" in system and "Koishi" in system, "she names Koishi, in both languages"
+    # 主仆式称呼是被禁的：提示词里不能出现，免得小模型照抄进台词。
+    assert "マスター" not in system and "主人" not in system
+
+
+def test_rule_based_lines_never_use_a_master_style_address():
+    # 规则台词在模型调用失败时直接上屏，称呼必须与提示词一致；四条分支（闲置、抚摸、短句预算、
+    # 普通点击）都查一遍。
+    events = (_event("idle"), _event("pet", zone="head"), _event("pet", phrase_budget="low"), _event("pet"))
+    for event in events:
+        reply = reflex.canned_reply(event)
+        assert "マスター" not in reply["ja"] and "主人" not in reply["zh"]
 
 
 def test_user_event_the_filter_hands_over_is_already_summarized():
@@ -108,14 +121,6 @@ def test_the_filter_is_told_to_keep_only_lines_that_mean_nothing():
     sent = calls.requests[0][-1]["content"]
     assert "ONLY when it means nothing" in sent and "When in doubt, escalate" in sent
     assert "however casual it sounds" in sent, "a statement, question, feeling or plan goes to the main session"
-
-
-def test_sync_notice_is_one_line_of_what_was_said_and_needs_no_answer():
-    notice = reflex.sync_notice(["嗯", "喂喂", "在吗", "哈哈", " " * 3, "x" * 80])
-    assert notice["cue"] == "" and notice["intent"].startswith("Sync only, no reply needed")
-    assert "5 listener turns" in notice["intent"], "an empty line is not a turn"
-    assert "在吗" in notice["intent"] and len(notice["intent"]) <= 300 and len(notice["context"]) <= 300
-    assert "\n" not in notice["intent"] + notice["context"]
 
 
 def test_system_and_chat_events_without_a_model_answer():

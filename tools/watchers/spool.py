@@ -38,8 +38,14 @@ from typing import Any, Callable
 WATCHER_HOME = "watchers"
 BOOT_REPLAY_WINDOW_S = 600.0
 MAX_EVENTS_BYTES = 1_000_000
-# Field caps: a wake is one line of model text, not a transcript.
-LIMITS = {"intent": 300, "context": 300, "cue": 120}
+# Field caps: a wake is one line of model text, not a transcript. ``raw`` is different: it is the
+# listener's own line, sent word for word next to the small model's summary, because a summary can
+# blur or drop what was actually said. A spoken line is far shorter than RAW_LIMIT, so nothing of
+# it is lost; the cap only bounds a runaway transcript.
+# 中文：各字段上限。intent / context / cue 是小模型的转述；raw 是用户说出口的原文，原样附上，
+# 防止转述走样或漏掉细节。一句话远短于 RAW_LIMIT，所以原话不会丢，上限只是防止超长转写撑爆一行。
+RAW_LIMIT = 1000
+LIMITS = {"intent": 300, "context": 300, "cue": 120, "raw": RAW_LIMIT}
 
 
 def _kind_dir_name(kind: str) -> str:
@@ -234,6 +240,7 @@ def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dic
 
     中文：把一条记录和路由信息组装成 watcher_event。字段结构与 ProcessRegistry._watch_event_base
     写出的一致，这样 gateway 现有的路由、profile 作用域、投递身份和重试逻辑可以直接复用。
+    其中 raw 是用户说出口的原文（没有原话的事件为空串），与 intent / context 的转述一并送达。
     """
     parent_session_id = str(route.get("parent_session_id") or "")
     return {
@@ -243,6 +250,7 @@ def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dic
         "intent": str(record.get("intent") or "")[:LIMITS["intent"]],
         "context": str(record.get("context") or "")[:LIMITS["context"]],
         "cue": str(record.get("cue") or "")[:LIMITS["cue"]],
+        "raw": str(record.get("raw") or "")[:LIMITS["raw"]],  # what the listener said, word for word
         "completed_at": float(record.get("ts") or 0.0),
         # Identity and routing, as ``ProcessRegistry._watch_event_base`` writes them.
         "session_id": f"watcher-{kind}",

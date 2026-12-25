@@ -15,7 +15,7 @@ import pytest
 
 from tests.tools.watcher_fakes import FakeTohkaBackend, stub_gateway_intent_probe
 from tools.watchers import spool
-from tools.watchers.daemon import WatcherDaemon, sync_every_from_env
+from tools.watchers.daemon import WatcherDaemon
 from tools.watchers.tohka import PetLadder, TohkaAdapter, build_ws_url, mcp_call_tool, server_url_from_mcp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -222,7 +222,7 @@ async def test_reflex_events_are_answered_on_the_channel_and_never_spooled(tmp_p
     assert [reply["ja"] for reply, _ in adapter.presented] == ["なんだ？", "なんだ？"]
     assert [pet for _, pet in adapter.presented] == [True, False]
     assert not (tmp_path / "events.jsonl").exists(), "nothing wakes the main session"
-    assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0, "sync": 0}
+    assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0}
     assert [(r["source"], r["text"], r["zh"]) for r in daemon._recent] == [
         ("user", "你好", "reflex"), ("tohka", "なんだ？", "怎么了？")], (
         "the daemon remembers only what just happened: what was said and how it was handled, what was answered")
@@ -240,11 +240,13 @@ async def test_brain_events_become_one_spool_line(tmp_path):
     assert len(records) == 1
     assert (records[0]["intent"], records[0]["context"], records[0]["cue"]) == (
         "asks for tomorrow's weather", "just greeted", "gaze camera")
-    assert adapter.presented == [] and "明天天气" not in json.dumps(records, ensure_ascii=False), (
-        "the summary is what travels, not the transcript")
+    assert adapter.presented == [], "a line with content is never answered by the daemon itself"
+    assert records[0]["raw"] == "明天天气？", "what the listener said travels word for word, next to the summary"
     await daemon.handle({"source": "error", "text": "unauthorized_4401"})
     assert adapter.holds == [False], "a channel error leaves no thinking pose on the avatar"
     assert len(spool.read_events(tmp_path / "events.jsonl", 0)[0]) == 2
+    # 没有用户原话的事件（error / system / pet / idle）不附 raw，免得主会话把频道错误当成用户说的话。
+    assert spool.read_events(tmp_path / "events.jsonl", 0)[0][1]["raw"] == ""
 
 
 @pytest.mark.asyncio
@@ -275,71 +277,20 @@ async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path, capfd
     assert "spoken-words" not in log and "channel down" not in log
 
 
-# ── periodic sync ─────────────────────────────────────────────────────────────
+# ── no periodic sync ─────────────────────────────────────────────────────────
 
-def _local_daemon(tmp_path, sync_every=3):
-    """A daemon whose reflex layer answers every line itself; escalation only for a weather question."""
+@pytest.mark.asyncio
+async def test_turns_answered_locally_never_wake_the_main_session(tmp_path):
+    """本地应答过的回合只留在频道上：不数轮次、不攒摘要，无论攒了多少条都不写 spool。"""
     def decide(event, recent):
-        if "天气" in str(event.get("text") or ""):
-            return {"route": "escalate", "intent": "asks for the weather"}
         return {"route": "reflex", "reply": {"ja": "むう", "zh": "唔"}}
 
-    daemon, _ = _daemon(tmp_path, [], decide)
-    daemon._sync_every = sync_every
-    return daemon
-
-
-def _spooled(tmp_path):
-    return spool.read_events(tmp_path / "events.jsonl", 0)[0]
-
-
-@pytest.mark.asyncio
-async def test_every_n_locally_answered_turns_one_sync_line_reaches_the_main_session(tmp_path):
-    daemon = _local_daemon(tmp_path, sync_every=3)
-    assert await daemon.handle({"source": "pet", "text": ""}) == "reflex"  # a touch is not a turn
-    for n, text in enumerate(["嗯", "喂喂", "在吗", "哈哈"]):
-        assert await daemon.handle({"source": "user", "text": text}) == "reflex"
-        assert len(daemon.adapter.presented) == n + 2, "every line is still answered on the channel"
-        if n < 2:
-            assert not (tmp_path / "events.jsonl").exists(), "the main session is not woken before the threshold"
-    records = _spooled(tmp_path)
-    assert len(records) == 1, "one sync line after three locally answered turns"
-    assert records[0]["intent"].startswith("Sync only, no reply needed")
-    assert all(t in records[0]["intent"] for t in ["嗯", "喂喂", "在吗"]), "the summary says what was said"
-    assert (daemon.counters["sync"], daemon.counters["escalate"], daemon._sync_turns) == (1, 0, ["哈哈"]), (
-        "the count starts over right after a sync: the fourth turn is the first of the next batch")
-    await daemon.handle({"source": "user", "text": "哦"})  # the second turn of the new batch
-    assert len(_spooled(tmp_path)) == 1
-    await daemon.handle({"source": "user", "text": "在"})
-    assert len(_spooled(tmp_path)) == 2, "the third turn of the new batch syncs again"
-
-
-@pytest.mark.asyncio
-async def test_a_normal_report_resets_the_sync_count(tmp_path):
-    daemon = _local_daemon(tmp_path, sync_every=3)
-    for text in ["嗯", "喂喂"]:
-        await daemon.handle({"source": "user", "text": text})
-    await daemon.handle({"source": "user", "text": "明天天气？"})  # escalates: the main session is awake
-    for text in ["哦", "哈"]:
-        await daemon.handle({"source": "user", "text": text})
-    assert len(_spooled(tmp_path)) == 1, "two turns since the report, then a third: not yet"
-    await daemon.handle({"source": "user", "text": "在"})
-    records = _spooled(tmp_path)
-    assert len(records) == 2 and records[1]["intent"].startswith("Sync only"), "only what came after the report"
-    assert "明天天气" not in records[1]["intent"]
-
-
-@pytest.mark.asyncio
-async def test_the_sync_threshold_comes_from_the_environment_and_can_be_switched_off(tmp_path, monkeypatch):
-    assert sync_every_from_env({}) == 5
-    assert sync_every_from_env({"HERMES_WATCHER_SYNC_EVERY": " 2 "}) == 2
-    assert sync_every_from_env({"HERMES_WATCHER_SYNC_EVERY": "soon"}) == 5, "a bad value falls back to the default"
-    monkeypatch.setenv("HERMES_WATCHER_SYNC_EVERY", "0")
-    daemon = _daemon(tmp_path, [], lambda e, r: {"route": "reflex", "reply": {"ja": "む"}})[0]
-    assert daemon._sync_every == 0
-    for _ in range(6):
-        await daemon.handle({"source": "user", "text": "嗯"})
-    assert not (tmp_path / "events.jsonl").exists() and daemon.counters["sync"] == 0
+    daemon, adapter = _daemon(tmp_path, [], decide)
+    for n in range(8):  # far past the sync threshold the daemon used to have
+        assert await daemon.handle({"source": "user", "text": ["嗯", "喂喂", "在吗"][n % 3]}) == "reflex"
+    assert len(adapter.presented) == 8
+    assert not (tmp_path / "events.jsonl").exists(), "no summary line, however many turns were answered here"
+    assert set(daemon.counters) == {"reflex", "escalate", "failed", "ignored"}
 
 
 @pytest.mark.asyncio
@@ -420,6 +371,7 @@ def test_daemon_subprocess_answers_locally_reports_the_rest_and_stops_on_sigterm
         backend.inject("user", "帮我查一下明天的天气")
         records = _wait_for(home, lambda d: spool.read_events(d / "events.jsonl", 0)[0])
         assert len(records) == 1 and "帮我查一下明天的天气" in records[0]["intent"]
+        assert records[0]["raw"] == "帮我查一下明天的天气", "the line itself reaches the main session unsummarized"
         assert "帮我查一下明天的天气" not in " ".join(m.get("text", "") for m in backend.actions("speak_chunk")), (
             "the listener's request is not answered by a daemon with no brain")
 

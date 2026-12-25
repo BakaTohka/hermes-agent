@@ -7,8 +7,6 @@ it loops::
     choice = reflex.decide(event, recent)       # at most one stateless small-model call
     reflex  -> await adapter.present(reply)     # answered on the channel, the main session stays asleep
     escalate-> spool.append_event(...)          # one line; the gateway wakes the main session with it
-    and every HERMES_WATCHER_SYNC_EVERY listener turns answered locally, one sync line
-    (what was said, as a one-line FYI nobody has to answer)
 
 It has no turn budget to run out of and no subagent stall monitor to trip: nothing here calls a
 model unless an event arrives, and a failing event is counted and skipped, never fatal. ``stop``
@@ -19,7 +17,7 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 （``python tools/watchers/daemon.py <kind> --home <dir>``），主循环只做三件事：
 取事件（阻塞等待，零 token）-> 交给 ``reflex.decide`` 路由（至多一次无状态小模型调用）->
 反射层应答直接在频道呈现，或把需要主会话记忆的事件写一行到 ``spool``，由 gateway 唤醒主会话；
-连续 HERMES_WATCHER_SYNC_EVERY 轮用户话语被本地应答后，再追加一行“仅供知晓”的同步摘要。
+每条上报都附上用户说出口的原文（``raw``）。本地应答过的回合只留在频道上，不攒摘要、不周期补报。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
 设计边界：没有回合预算，也没有子代理停滞监控——没有事件就不调模型；单个事件处理失败只计数并跳过，
 不会让 daemon 退出。``stop`` 即来自 ``watcher_tool`` 的 SIGTERM，daemon 随后写出 ``state: stopped`` 并退出。
@@ -41,10 +39,6 @@ from typing import Any, Callable
 HEARTBEAT_S = 15.0
 FAILURE_SLEEP_S = 1.0
 _TOKEN_ENV = "TOHKA_MCP_TOKEN"
-# 周期同步：连续多少轮用户对话被反射层本地应答后，给主会话推一行摘要。默认 5，
-# 可用环境变量 HERMES_WATCHER_SYNC_EVERY 覆盖；设为 0（或负数）即关闭。
-SYNC_EVERY_DEFAULT = 5
-SYNC_EVERY_ENV = "HERMES_WATCHER_SYNC_EVERY"
 
 # 以文件方式运行时（daemon 从仓库根目录启动）__package__ 为空，需要手动把仓库根目录加入导入路径。
 if __package__ in (None, ""):  # run as a file by a daemon launched from the checkout root
@@ -59,21 +53,6 @@ def build_adapter(kind: str, server_url: str = "") -> Any:
     """
     from tools.watchers import load_adapter
     return load_adapter(kind)(server_url=server_url, token=os.environ.get(_TOKEN_ENV, ""))
-
-
-def sync_every_from_env(environ: Any = os.environ) -> int:
-    """How many locally answered turns make one sync notice (``HERMES_WATCHER_SYNC_EVERY``).
-
-    中文：读取同步阈值。环境变量缺失或不是整数时用默认值 SYNC_EVERY_DEFAULT；
-    设为 0 或负数表示关闭周期同步。
-    """
-    raw = str(environ.get(SYNC_EVERY_ENV) or "").strip()
-    if not raw:
-        return SYNC_EVERY_DEFAULT
-    try:
-        return int(raw)
-    except ValueError:
-        return SYNC_EVERY_DEFAULT
 
 
 def _log(message: str) -> None:
@@ -91,8 +70,7 @@ class WatcherDaemon:
     def __init__(self, *, kind: str, directory: Path, adapter: Any,
                  decide: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
                  heartbeat_s: float = HEARTBEAT_S, sleep: Callable[[float], Any] = asyncio.sleep,
-                 clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic,
-                 sync_every: int | None = None) -> None:
+                 clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic) -> None:
         # reflex / spool 延迟导入，避免模块加载期的循环依赖；decide、sleep、clock、mono 均可注入，便于测试替换。
         from tools.watchers import reflex, spool
         self._spool = spool
@@ -105,13 +83,9 @@ class WatcherDaemon:
         self._sleep = sleep
         self._clock = clock
         self._mono = mono
-        # 同步阈值：未显式指定时读环境变量；<= 0 表示不做周期同步。
-        self._sync_every = sync_every_from_env() if sync_every is None else int(sync_every)
-        # 尚未同步的本地应答回合（只存用户说的话，最多留最近 sync_every 条）。
-        self._sync_turns: list[str] = []
         self._stopping = asyncio.Event()
         self._recent: list[dict[str, Any]] = []
-        self.counters = {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0, "sync": 0}
+        self.counters = {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
         self.last_event_at: float | None = None
         self.last_error: str | None = None
         self.handled: list[dict[str, Any]] = []  # what ``handle`` did, for tests and diagnostics
@@ -133,7 +107,7 @@ class WatcherDaemon:
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
           否则一律写入 spool 上报主会话；
         - 来源为 error 的上报要撤下“思考中”姿势，因为频道上没有人会去应答一条错误；
-        - 一条事件处理完后再做周期同步的计数（见 _count_local_turn）并写一行脱敏日志。
+        - 一条事件处理完后写一行脱敏日志。
         """
 
         source = str(event.get("source") or "system")
@@ -147,10 +121,15 @@ class WatcherDaemon:
                 self.counters["reflex"] += 1
                 outcome = "reflex"
             else:
+                # raw：用户说出口的原文，原样随上报送达。intent / context 是小模型的转述，可能走样或
+                # 漏掉细节，所以原话必须另附；pet / idle / error / system 这类没有“用户原话”的事件留空。
+                # 长度上限由 spool 的 LIMITS 把关（远高于一句话的长度）。
+                raw = str(event.get("text") or "") if source in ("user", "chat") else ""
                 self._spool.append_event(self.directory, {
                     "intent": choice.get("intent") or f"{source} event",
                     "context": choice.get("context") or "",
-                    "cue": choice.get("cue") or ""})
+                    "cue": choice.get("cue") or "",
+                    "raw": raw})
                 self.counters["escalate"] += 1
                 if source == "error":  # nobody answers an error on the channel: no thinking pose
                     await self.adapter.hold(False)
@@ -167,43 +146,11 @@ class WatcherDaemon:
             self._recent_push({"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
         self.handled.append({"source": source, "outcome": outcome})
         del self.handled[:-50]
-        self._count_local_turn(source, outcome, event)
         # 脱敏日志：只有来源、结果、耗时和计数，没有事件文本。
         _log(f"event source={source} outcome={outcome} in {self._mono() - started:.2f}s "
              + " ".join(f"{name}={count}" for name, count in self.counters.items())
              + (f" error={self.last_error}" if outcome == "failed" else ""))
         return outcome
-
-    def _count_local_turn(self, source: str, outcome: str, event: dict[str, Any]) -> None:
-        """Periodic sync: count the listener's turns answered locally; every ``sync_every`` of them, send one line.
-
-        中文：周期同步的计数。只统计“用户/聊天来源 + 反射层本地应答”的回合，pet / idle 不算。
-        - 正常上报（escalate）会唤醒主会话，所以清零，下一批从零开始；
-        - 攒够 sync_every 轮就把这些回合压成一行摘要写入 spool，然后清零；
-        - 同步关闭（sync_every <= 0）时不计数。
-        """
-        if outcome == "escalate":
-            self._sync_turns.clear()
-            return
-        if self._sync_every <= 0 or outcome != "reflex" or source not in ("user", "chat"):
-            return
-        self._sync_turns.append(str(event.get("text") or ""))
-        del self._sync_turns[:-self._sync_every]  # the summary is always about the last N turns
-        if len(self._sync_turns) >= self._sync_every:
-            self._sync()
-
-    def _sync(self) -> None:
-        """把最近几轮本地应答压成一行“仅供知晓”的通知写入 spool。
-
-        中文：写入失败（状态目录不可写等）只记下异常类型，不清零——下一次本地应答时会再试。
-        """
-        try:
-            self._spool.append_event(self.directory, self._reflex.sync_notice(self._sync_turns))
-        except OSError as exc:
-            self.last_error = type(exc).__name__
-            return
-        self.counters["sync"] += 1
-        self._sync_turns.clear()
 
     def _beat(self, state: str = "running") -> None:
         """写一次心跳（pid、状态、计数器、连接情况等）到 status.json；写失败只影响状态行，不影响 daemon。"""
@@ -237,7 +184,7 @@ class WatcherDaemon:
             self._spool.write_status(self.directory, started_at=self._clock(), endpoint=endpoint)
             if hasattr(self.adapter, "start"):
                 self.adapter.start()
-            _log(f"started kind={self.kind} pid={os.getpid()} sync_every={self._sync_every}")
+            _log(f"started kind={self.kind} pid={os.getpid()}")
             while not self._stopping.is_set():
                 if pending is None:
                     pending = asyncio.ensure_future(self.adapter.next_event())

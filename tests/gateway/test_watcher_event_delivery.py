@@ -37,6 +37,12 @@ def test_the_wake_is_one_line_with_only_what_the_answer_needs():
     assert "\n" not in text and "ASYNC" not in text and "transcript" not in text and "Dispatched" not in text
     assert format_watcher_event(_event(cue="", context="")) == '[WATCHER tohka] {"intent": "asks for the weather"}'
     assert format_watcher_event({"kind": "qq"}) == "[WATCHER qq] {}"
+    # raw：用户说出口的原文，跟在小模型的转述后面原样送达；空值（没有用户原话的事件）不占位置。
+    with_raw = format_watcher_event(_event(raw="  明天天气？\n怎么样 "))
+    assert with_raw == ('[WATCHER tohka] {"intent": "asks for the weather", "context": "just greeted", "cue": "gaze camera", '
+                        '"raw": "明天天气？\\n怎么样"}')
+    assert "\n" not in with_raw, "a wake stays one line whatever the listener's line contains"
+    assert '"raw"' not in format_watcher_event(_event(raw="   "))
     assert _format_gateway_process_notification(_event()) == text
 
 
@@ -50,11 +56,11 @@ def test_the_gateway_drain_keeps_a_watcher_event_and_leaves_delegations_to_their
 
 
 def test_spool_field_caps_bound_the_wake(tmp_path):
-    spool.append_event(tmp_path, {"intent": "i" * 1000, "context": "c" * 1000, "cue": "u" * 1000})
+    spool.append_event(tmp_path, {"intent": "i" * 1000, "context": "c" * 1000, "cue": "u" * 1000, "raw": "话" * 2000})
     records, _ = spool.read_events(tmp_path / "events.jsonl", 0)
-    assert [len(records[0][k]) for k in ("intent", "context", "cue")] == [300, 300, 120]
+    assert [len(records[0][k]) for k in ("intent", "context", "cue", "raw")] == [300, 300, 120, 1000]
     event = spool.build_event(records[0], ROUTE, "tohka")
-    assert len(format_watcher_event(event)) < 1100
+    assert len(format_watcher_event(event)) < 2300
 
 
 def test_spool_drain_reads_each_line_once_and_skips_what_a_restart_too_old(tmp_path):
@@ -99,7 +105,8 @@ async def _wake_chain(monkeypatch, tmp_path, mode):
     runner._drain_watcher_spool(completion_queue)
     assert completion_queue.qsize() == 0, "the line was read on the first pass and is not delivered twice"
 
-    spool.append_event(directory, {"intent": "then asks for tomorrow"})
+    said = "明天天气怎么样，会不会下雨？"
+    spool.append_event(directory, {"intent": "then asks for tomorrow", "context": "asking about the weather", "raw": said})
     runner._drain_watcher_spool(completion_queue)
     event = completion_queue.queue[0]
     assert event["type"] == "watcher_event" and event["event_id"].startswith("w-")
@@ -112,7 +119,8 @@ async def _wake_chain(monkeypatch, tmp_path, mode):
     wake = adapter.handle_message.await_args.args[0]
     assert wake.internal is True and wake.source.platform is Platform.TELEGRAM and wake.source.chat_id == "123"
     first_line = wake.text.splitlines()[0]
-    assert first_line == '[WATCHER tohka] {"intent": "then asks for tomorrow"}'
+    assert first_line == '[WATCHER tohka] {"intent": "then asks for tomorrow", "context": "asking about the weather", "raw": "明天天气怎么样，会不会下雨？"}'
+    assert json.loads(first_line.split("] ", 1)[1])["raw"] == said, "the main session gets the line itself, not a paraphrase"
     assert "ASYNC DELEGATION" not in wake.text and completion_queue.empty()
 
 
