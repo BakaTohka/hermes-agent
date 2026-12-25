@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from tools.watchers import qq, reflex
-from tools.watchers.daemon import WatcherDaemon
+from tools.watchers.daemon import GROUP_MESSAGES_KEEP, GROUP_MESSAGES_LIMIT, WatcherDaemon
 from tools.watchers.spool import read_events
 
 _TOKEN = "qq-test-token-0000"
@@ -480,33 +480,42 @@ class _Calls:
 
 def test_group_chatter_between_other_members_is_ignored():
     calls = _Calls({"act": "ignore"})
-    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
+    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {
+        "route": "ignore", "model_answer": {"act": "ignore"}}
     assert len(calls.requests) == 1
-    sent = calls.requests[0][-1]["content"]
-    assert "哈哈哈哈" in sent and "小明" in sent and "绝不替十香在群里发言" in sent
-    assert "特别注意" not in sent, "十香没有刚发言时，不提“她发起了对话”的规则"
-    assert "简体中文" in sent, "上报的 intent 和 context 被要求用简体中文"
-    assert "C1all0" in sent and "Koishi" in sent, "群友在找 Koishi 或跟他说话时也要上报，好让十香搭话"
+    messages = calls.requests[0]
+    system = messages[0]["content"]
+    assert messages[0]["role"] == "system" and system == reflex.GROUP_SYSTEM_PROMPT
+    assert "绝不替十香在群里发言" in system and "简体中文" in system
+    assert "特别注意" not in system, "十香没有刚发言时，不提“她发起了对话”的规则"
+    assert "C1all0" in system and "Koishi" in system, "群友在找 Koishi 或跟他说话时也要上报，好让十香搭话"
+    payload = json.loads(messages[-1]["content"])
+    assert payload == {"type": "group_msg", "group_id": str(_GROUP), "user_id": "7", "sender": "小明(7)",
+                       "is_owner": False, "mentions_bot": False, "text": "哈哈哈哈"}
+    assert "哈哈哈哈" not in system, "动态消息只在 user JSON 里，不进固定 system prompt"
 
 
 def test_a_group_message_worth_attention_escalates_with_the_speaker_and_the_raw_line():
-    calls = _Calls({"act": "escalate", "intent": "有人问十香今晚播不播", "context": "群里在聊直播", "cue": ""})
+    answer = {"act": "escalate", "intent": "有人问十香今晚播不播", "context": "群里在聊直播", "cue": ""}
+    calls = _Calls(answer)
     choice = reflex.decide(_group_event("十香今晚播吗"), [], complete=calls)
     assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001]：有人问十香今晚播不播"
     assert choice["context"] == "群里在聊直播"
+    assert choice["model_answer"] == answer, "原始判定留给 daemon 作为 assistant 消息续接"
 
 
 def test_a_mention_of_the_bot_goes_to_the_model_with_the_mentions_bot_flag():
     # @ 十香 不再硬规则直报：mentions_bot 作为上下文传给小模型，由它决定上报还是忽略。
     calls = _Calls({"act": "escalate", "intent": "有人在群里 @ 十香问在不在", "context": "", "cue": ""})
     choice = reflex.decide(_group_event("@我 在吗", mentions_bot=True), [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：有人在群里 @ 十香问在不在",
-                      "context": "", "cue": ""}
-    sent = calls.requests[0][-1]["content"]
-    assert '"mentions_bot": true' in sent and "@我 在吗" in sent, "模型能看到这条消息 @ 了十香"
+    assert (choice["route"], choice["intent"], choice["context"], choice["cue"]) == (
+        "escalate", "QQ群 小明(7) [group:20001]：有人在群里 @ 十香问在不在", "", "")
+    payload = json.loads(calls.requests[0][-1]["content"])
+    assert payload["mentions_bot"] is True and payload["text"] == "@我 在吗", "模型能看到这条消息 @ 了十香"
     # 明显无关的测试消息：即使 @ 了十香，小模型答 ignore 也忽略。
     calls = _Calls({"act": "ignore"})
-    assert reflex.decide(_group_event("@十香 （测试：偏离了话题）", mentions_bot=True), [], complete=calls) == {"route": "ignore"}
+    assert reflex.decide(_group_event("@十香 （测试：偏离了话题）", mentions_bot=True), [], complete=calls)[
+        "route"] == "ignore"
     assert len(calls.requests) == 1, "a mention is judged by the small model, not hard-coded"
 
 
@@ -549,21 +558,23 @@ def test_a_group_message_from_koishi_himself_goes_to_the_model_marked_as_koishi(
     calls = _Calls({"act": "escalate", "intent": "Koishi 在叫十香", "context": "群里在聊直播", "cue": ""})
     choice = reflex.decide(_group_event("十香在吗", user_id=3296434703, sender_name="C1all0", is_owner=True),
                            [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ群 Koishi(C1all0,3296434703) [group:20001]：Koishi 在叫十香",
-                      "context": "群里在聊直播", "cue": ""}
-    sent = calls.requests[0][-1]["content"]
-    assert "Koishi(C1all0,3296434703)" in sent and "十香在吗" in sent, "模型能看到发言者就是 Koishi 本人"
+    assert (choice["route"], choice["intent"], choice["context"], choice["cue"]) == (
+        "escalate", "QQ群 Koishi(C1all0,3296434703) [group:20001]：Koishi 在叫十香", "群里在聊直播", "")
+    payload = json.loads(calls.requests[0][-1]["content"])
+    assert payload["sender"] == "Koishi(C1all0,3296434703)" and payload["text"] == "十香在吗", \
+        "模型能看到发言者就是 Koishi 本人"
+    assert payload["is_owner"] is True and payload["user_id"] == "3296434703"
     # 话题明显偏离、与十香无关的 Koishi 发言：小模型答 ignore 就忽略，不再硬规则直报。
     calls = _Calls({"act": "ignore"})
     off_topic = _group_event("（测试：偏离了话题）", user_id=3296434703, sender_name="C1all0", is_owner=True)
-    assert reflex.decide(off_topic, [], complete=calls) == {"route": "ignore"}
+    assert reflex.decide(off_topic, [], complete=calls)["route"] == "ignore"
     assert len(calls.requests) == 1, "Koishi's own line is judged by the small model, not hard-coded"
     # 事件没有 is_owner 标记时（旧事件 / 直接构造的事件）也能凭 QQ 号认出他，同样标成 Koishi(...)。
     plain = _group_event("在吗", user_id=3296434703, sender_name="C1all0")
     plain["meta"].pop("is_owner", None)
     calls = _Calls({"act": "escalate", "intent": "Koishi 在说话", "context": "", "cue": ""})
     assert reflex.decide(plain, [], complete=calls)["route"] == "escalate"
-    assert "Koishi(C1all0,3296434703)" in calls.requests[0][-1]["content"]
+    assert json.loads(calls.requests[0][-1]["content"])["sender"] == "Koishi(C1all0,3296434703)"
     # 只有 QQ 号、或只有昵称时，标注仍然写成 Koishi(...)，不留空括号。
     only_id = reflex.qq_speaker({"user_id": 3296434703})
     only_name = reflex.qq_speaker({"user_id": 3296434703, "sender_name": "Koishi"})
@@ -604,34 +615,37 @@ def test_a_group_message_carries_tohkas_own_recent_line_inside_the_fifteen_minut
 
 
 def test_a_reply_to_tohkas_own_recent_line_goes_to_the_model_with_her_line_in_the_prompt():
-    # 十香刚发完言的活跃窗口里，群友的接话也交给小模型；指令里带上十香刚说过的那句话，由它判断是不是在接话。
+    # 十香刚发完言的活跃窗口里，群友的接话也交给小模型；user JSON 里带上十香刚说过的那句话，由它判断是不是在接话。
     calls = _Calls({"act": "escalate", "intent": "在接十香的话", "context": "十香刚才在群里问还没睡的人在吗", "cue": ""})
     event = _group_event("还没睡，在的", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
     choice = reflex.decide(event, [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：在接十香的话",
-                      "context": "十香刚才在群里问还没睡的人在吗", "cue": ""}
-    sent = calls.requests[0][-1]["content"]
-    assert "还没睡，有人在吗" in sent and "3 分钟前" in sent, "提示词带上十香刚才那句话和距今时间"
-    assert "接她的话" in sent, "指令写明在接十香的话就上报"
+    assert (choice["route"], choice["intent"], choice["context"], choice["cue"]) == (
+        "escalate", "QQ群 小明(7) [group:20001]：在接十香的话", "十香刚才在群里问还没睡的人在吗", "")
+    messages = calls.requests[0]
+    payload = json.loads(messages[-1]["content"])
+    assert payload["recent_self_msg"] == {"text": "还没睡，有人在吗", "minutes_ago": 3}, \
+        "消息 JSON 带上十香刚才那句话和距今分钟数"
+    assert "接她的话" in messages[0]["content"], "静态规则（system）写明在接十香的话就上报"
     # 活跃窗口内话题已经明显偏离成与十香无关的闲聊：小模型答 ignore 就忽略，不再硬规则直报。
     calls = _Calls({"act": "ignore"})
     off_topic = _group_event("（测试：偏离了话题）", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
-    assert reflex.decide(off_topic, [], complete=calls) == {"route": "ignore"}
+    assert reflex.decide(off_topic, [], complete=calls)["route"] == "ignore"
     assert len(calls.requests) == 1, "a reply inside the active window is judged by the small model"
-    # 标记里没有十香那句话（记录损坏 / 为空）时，指令里不写这条提示，退回平时的规则。
+    # 标记里没有十香那句话（记录损坏 / 为空）时，user JSON 不带 recent_self_msg，退回平时的规则。
     empty = _group_event("x", recent_self_msg={"text": "", "minutes_ago": 1})
     calls = _Calls({"act": "ignore"})
-    assert reflex.decide(empty, [], complete=calls) == {"route": "ignore"}
-    assert "在群里说过：「" not in calls.requests[0][-1]["content"]
+    assert reflex.decide(empty, [], complete=calls)["route"] == "ignore"
+    assert "recent_self_msg" not in json.loads(calls.requests[0][-1]["content"])
 
 
 def test_without_a_recent_line_the_usual_decision_stands():
-    # 平时：没带 recent_self_msg，提示词里写明群里有 Koishi 本人，小模型答 ignore 就忽略。
+    # 平时：没带 recent_self_msg，system 里写明群里有 Koishi 本人，小模型答 ignore 就忽略。
     calls = _Calls({"act": "ignore"})
-    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
-    sent = calls.requests[0][-1]["content"]
-    assert "3296434703" in sent and "Koishi(...)" in sent, "the model is told who Koishi is"
-    assert "都不是 Koishi" not in sent, "the old rule claimed nobody in the group was Koishi"
+    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls)["route"] == "ignore"
+    system = calls.requests[0][0]["content"]
+    assert "3296434703" in system and "Koishi(...)" in system, "the model is told who Koishi is"
+    assert "都不是 Koishi" not in system, "the old rule claimed nobody in the group was Koishi"
+    assert "recent_self_msg" not in json.loads(calls.requests[0][-1]["content"])
 
 
 def test_a_group_report_without_a_sender_name_or_group_id_degrades_cleanly():
@@ -648,7 +662,7 @@ def test_a_group_report_without_a_sender_name_or_group_id_degrades_cleanly():
 
 @pytest.mark.asyncio
 async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_names(tmp_path):
-    # 两个群、一个私聊、本地 tohka 各记各的近期对话：不同会话不串台，QQ 记录带发送者名称。
+    # 两个群各自维护独立的多轮 messages（user/assistant 续接）；私聊与本地 tohka 仍用旧的近期对话记录。
     seen: list[tuple[dict, list[dict]]] = []
 
     def decide(event, recent):
@@ -671,31 +685,44 @@ async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_name
     assert await daemon.handle(private) == "escalate"
     assert await daemon.handle({"source": "user", "text": "本地的话"}) == "escalate"
     assert await daemon.handle(_group_event("第二句")) == "ignored"
-    # 第二次在 20001 群里说话时，只带这个群自己的历史，并带发送者昵称和 QQ 号；另一个群、私聊、tohka 都看不到。
-    assert seen[-1][1] == [{"source": "chat", "text": "[小明(7)] 十香在吗", "zh": "ignored"}]
-    assert set(daemon._history) == {f"qq_group:{_GROUP}", f"qq_group:{_OTHER_GROUP}",
-                                    "qq_private:3296434703", "tohka"}
-    assert daemon._history[f"qq_group:{_OTHER_GROUP}"][0]["text"] == "[小红(8)] 另一个群的话"
+    # 第二次在 20001 群里说话时，只带这个群自己的 messages（上一轮 user + assistant 续接）；
+    # 另一个群、私聊、tohka 都看不到。群消息是含发送者昵称和 QQ 号的精简 JSON。
+    history = seen[-1][1]
+    assert [m["role"] for m in history] == ["user", "assistant"]
+    assert json.loads(history[0]["content"]) == {
+        "type": "group_msg", "group_id": str(_GROUP), "user_id": "7", "sender": "小明(7)",
+        "is_owner": False, "mentions_bot": False, "text": "十香在吗"}
+    assert history[1]["content"] == '{"act":"ignore"}'
+    assert set(daemon._messages) == {f"qq_group:{_GROUP}", f"qq_group:{_OTHER_GROUP}"}
+    assert set(daemon._history) == {"qq_private:3296434703", "tohka"}
+    other_first = json.loads(daemon._messages[f"qq_group:{_OTHER_GROUP}"][0]["content"])
+    assert (other_first["text"], other_first["sender"]) == ("另一个群的话", "小红(8)")
     assert daemon._history["qq_private:3296434703"][0]["text"] == "[Koishi(C1all0,3296434703)] 私聊的话", \
         "Koishi 本人的昵称和 QQ 号都写进历史"
     assert daemon._history["tohka"][0]["text"] == "本地的话", "本地频道没有多人对话，保持原文"
-    # Koishi 在群里说话时同样标成 Koishi(...)，与普通群友区分开。
+    # Koishi 在群里说话时同样标成 Koishi(...)，与普通群友区分开；user 后紧跟 assistant 判定。
     await daemon.handle(_group_event("我来啦", user_id=3296434703, sender_name="C1all0", is_owner=True))
-    assert daemon._history[f"qq_group:{_GROUP}"][-1]["text"] == "[Koishi(C1all0,3296434703)] 我来啦"
-    # 每个会话只留最近 reflex.RECENT_LINES 条。
-    for n in range(reflex.RECENT_LINES + 3):
+    messages = daemon._messages[f"qq_group:{_GROUP}"]
+    assert json.loads(messages[-2]["content"])["sender"] == "Koishi(C1all0,3296434703)"
+    assert messages[-1]["role"] == "assistant"
+    # 超过上限时一次性裁掉最早的若干完整轮次：仍以 user 开头、以 assistant 结尾，最近消息保留。
+    for n in range(GROUP_MESSAGES_LIMIT):
         await daemon.handle(_group_event(f"第{n}句"))
-    lines = daemon._history[f"qq_group:{_GROUP}"]
-    assert len(lines) == reflex.RECENT_LINES and lines[-1]["text"] == f"[小明(7)] 第{reflex.RECENT_LINES + 2}句"
+    messages = daemon._messages[f"qq_group:{_GROUP}"]
+    assert GROUP_MESSAGES_KEEP <= len(messages) <= GROUP_MESSAGES_LIMIT
+    assert messages[0]["role"] == "user" and messages[-1]["role"] == "assistant"
+    assert json.loads(messages[-2]["content"])["text"] == f"第{GROUP_MESSAGES_LIMIT - 1}句"
+    assert all("十香在吗" not in m["content"] for m in messages), "最早轮次被裁掉"
 
 
 @pytest.mark.asyncio
 async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(tmp_path, monkeypatch):
-    # 十香自己发的消息（回显 / last_sent.json 同步）记成 [十香] 正文，不调 decide、不写 spool、不计数。
-    calls: list[dict] = []
+    # 十香自己发的消息（回显 / last_sent.json 同步）在群里以 self_sent JSON 的 user 消息入栈，
+    # 不调 decide、不写 spool、不计数；私聊仍保持旧的 [十香] 历史记录。
+    calls: list[tuple[dict, list[dict]]] = []
 
     def decide(event, recent):
-        calls.append(event)
+        calls.append((event, recent))
         return {"route": "ignore"}
 
     class Adapter:
@@ -712,28 +739,38 @@ async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(
     assert await daemon.handle(echo) == "self"
     assert calls == [] and daemon.counters == {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
     assert not (tmp_path / "events.jsonl").exists(), "her own line wakes nobody"
-    assert daemon._history[f"qq_group:{_GROUP}"] == [{"source": "self", "text": "[十香] 我刚来", "zh": ""}]
+    assert daemon._messages[f"qq_group:{_GROUP}"] == [
+        {"role": "user", "content": reflex.self_sent_json(_GROUP, "我刚来")}]
+    assert f"qq_group:{_GROUP}" not in daemon._history, "群会话只写 messages，不再写旧的 _history"
     # 同一句话再回显一次（或由 last_sent 同步补上）不重复记。
     assert await daemon.handle(dict(echo)) == "self"
-    assert len(daemon._history[f"qq_group:{_GROUP}"]) == 1
+    assert len(daemon._messages[f"qq_group:{_GROUP}"]) == 1
 
-    # 主会话发消息后 last_sent.json 更新：下一群友的消息判定前先把十香的话补进该会话历史。
+    # 主会话发消息后 last_sent.json 更新：下一群友的消息判定前先把十香的话补进该会话 messages。
     now = time.time()
     path.write_text(json.dumps({str(_GROUP): {"ts": now, "text": "大伙好，我负责吃面包"},
                                 "private:778899": {"ts": now, "text": "在吗"}}, ensure_ascii=False), encoding="utf-8")
     await daemon.handle(_group_event("在的"))
-    assert calls and calls[-1]["text"] == "在的"
-    # 带给小模型的历史：十香那句话在前，群友的接话在后；私聊的历史另存，互不串台。
-    assert [line["text"] for line in daemon._history[f"qq_group:{_GROUP}"]] == ["[十香] 我刚来", "[十香] 大伙好，我负责吃面包",
-                                                                                "[小明(7)] 在的"]
+    assert calls and calls[-1][0]["text"] == "在的"
+    # 带给小模型的历史：十香那两句 self_sent 在前；群友的接话（当前 user）由 reflex 追加，判定后紧跟 assistant。
+    history = calls[-1][1]
+    assert [m["role"] for m in history] == ["user", "user"]
+    assert [json.loads(m["content"])["text"] for m in history] == ["我刚来", "大伙好，我负责吃面包"]
+    assert [json.loads(m["content"])["type"] for m in history] == ["self_sent", "self_sent"]
+    messages = daemon._messages[f"qq_group:{_GROUP}"]
+    assert [m["role"] for m in messages] == ["user", "user", "user", "assistant"]
+    assert json.loads(messages[2]["content"])["text"] == "在的"
+    assert json.loads(messages[2]["content"])["type"] == "group_msg"
+    assert messages[3]["content"] == '{"act":"ignore"}'
     assert daemon._history["qq_private:778899"][0]["text"] == "[十香] 在吗"
     # 同一条记录不会反复同步；太旧的记录（超过 15 分钟窗口）不回放。
     await daemon.handle(_group_event("第二句"))
-    assert [line["text"] for line in daemon._history[f"qq_group:{_GROUP}"]].count("[十香] 大伙好，我负责吃面包") == 1
+    contents = [m["content"] for m in daemon._messages[f"qq_group:{_GROUP}"]]
+    assert sum('"text":"大伙好，我负责吃面包"' in content for content in contents) == 1
     path.write_text(json.dumps({str(_GROUP): {"ts": now - qq.SELF_ACTIVE_WINDOW_S - 60, "text": "很久以前"}}, ensure_ascii=False),
                     encoding="utf-8")
     daemon._sync_self_messages(now)
-    assert not any("很久以前" in line["text"] for line in daemon._history.get(f"qq_group:{_GROUP}", []))
+    assert not any("很久以前" in m["content"] for m in daemon._messages.get(f"qq_group:{_GROUP}", []))
     # 文件读不到 / 写坏了都不影响正常判定。
     path.write_text("{not json", encoding="utf-8")
     daemon._sync_self_messages(now)
@@ -766,3 +803,8 @@ async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated
     records, _ = read_events(tmp_path / "events.jsonl", 0)
     assert len(records) == 1, "the ignored line woke nobody"
     assert (records[0]["intent"], records[0]["raw"]) == ("QQ群 小明：问十香在不在", "十香在吗")
+    messages = daemon._messages[f"qq_group:{_GROUP}"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]
+    assert json.loads(messages[1]["content"]) == {"act": "ignore"}
+    assert json.loads(messages[3]["content"]) == {"act": "escalate", "intent": "QQ群 小明：问十香在不在",
+                                                 "context": "", "cue": ""}

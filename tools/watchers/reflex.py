@@ -23,6 +23,9 @@ QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允�
 发言。所有群消息（包括 @ 十香、Koishi 本人的发言和十香 15 分钟内刚在群里说过话之后群友的接话）都交给小模型，
 结合会话历史、``meta.recent_self_msg``、``mentions_bot`` 标记和 ``Koishi(昵称,QQ号)`` 身份判断：@ 十香、在接十香
 的话、在找 Koishi、Koishi 在叫十香或聊相关话题就上报，话题已经明显偏离成与十香无关的闲聊就忽略。
+判定规则与 JSON 输出格式全部放在固定的 system prompt（``GROUP_SYSTEM_PROMPT``，字节稳定，利于 prompt cache），
+不再每轮拼进 user 内容；daemon 按群维护多轮 ``messages``（每条群消息/十香自己的话都是精简 JSON 的 user，
+小模型的原始 JSON 判定是紧随其后的 assistant），请求时拼成 ``system -> user -> assistant -> ...``。
 调用失败或答非所问时一律按原文上报，宁可多报也不吞消息。判定指令和上报文案都用简体中文。
 QQ 上报的 intent 只写“谁、在哪个会话”：群消息带发送者 ``昵称(QQ号)``（Koishi 本人写成 ``Koishi(昵称,QQ号)``）和
 ``[group:<群号>]``，私信带发送者和 ``(private:<QQ号>)``；原话由 daemon 另附在 ``raw`` 里，context 不再写套话。
@@ -37,7 +40,8 @@ QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都上
   （``is_state_change``）命中关键词后连小模型都不调，直接上报，避免被当成闲聊吞掉。
 - 没有周期同步摘要：本地应答过的回合不打扰主会话，需要主会话知道的事每条都单独上报一行。
 - 每次调用都是独立请求：系统提示 + 当前事件 + 同一会话最近 RECENT_LINES 条对话（daemon 按会话分别保存），
-  不累积历史，所以调用成本不随 daemon 运行时长增长。
+  不累积历史，所以调用成本不随 daemon 运行时长增长。QQ 群例外：静态判定规则固定在 system prompt，
+  daemon 按群维护多轮 user/assistant messages 续接（每条消息是 OneBot 结构化精简 JSON），前缀尽量稳定以保 prompt cache。
 - QQ 上报的 intent 只写发送者和会话标识（群：昵称(QQ号) [group:群号]，Koishi 本人写成 Koishi(昵称,QQ号)；
   私信：昵称 (private:QQ号)），原话在 raw 里，context 留空或不写套话。
 - QQ 群里没有任何跳过小模型的硬规则；@ 十香、Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的发言和十香
@@ -359,54 +363,38 @@ def is_state_change(text: Any) -> bool:
 # QQ 群聊的频道标记（tools/watchers/qq.py 把它写在事件的 meta.channel 里）。
 QQ_CHANNEL = "qq_group"
 
-# QQ 群消息的判定指令，用简体中文写（群里的话和小模型上报用的都是中文）。只允许“忽略”或“上报”两种应答，
-# 不提供任何由反射层作答的格式——提示词里不出现台词格式，小模型就没有可照抄的作答模板；即使它仍给出应答，
-# _decide_group_chat 也只会当成上报。
-# 群里没有任何跳过小模型的硬规则：@ 十香 只作为事件里的 ``mentions_bot`` 标记传给小模型，由它结合上下文决定；
-# Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的发言和十香刚说完话后的接话同样要过小模型：提示词写明 Koishi
-# 的标注方式，并在 ``group_instruction`` 里附上十香刚说过的那句话（``meta.recent_self_msg``），让小模型判断
-# 是接话还是已经偏离话题。
-GROUP_RULES = (
-    "这条消息来自十香所在的一个 QQ 群。群里有其他群友，也有 Koishi 本人（QQ 号 3296434703，群昵称 C1all0）："
-    "发言者标注为 Koishi(...) 的就是 Koishi 本人，其余标注都是其他群友。十香正安静地看着群聊。"
-    "事件里的 mentions_bot 为 true 表示这条消息 @ 了十香。请结合群里前后的对话判断这条消息值不值得告诉主会话。\n"
+# QQ 群小模型的固定系统提示：字节稳定（不含发送者、群号、历史等每轮变化的内容），放在 messages[0]，
+# 让上游的 prompt cache 能命中前缀。动态信息（每条群消息、十香自己发的话、历史判定）都在后续 messages 里。
+# 只允许“忽略”或“上报”两种应答，不提供任何由反射层作答的格式——提示词里不出现台词格式，小模型就没有可照抄的
+# 作答模板；即使它仍给出应答，_decide_group_chat 也只会当成上报。
+# 群里没有任何跳过小模型的硬规则：@ 十香 只作为消息 JSON 里的 ``mentions_bot`` 字段传给小模型；Koishi 本人
+# （``QQ_OWNER_ID``，默认 3296434703）的发言和十香刚说完话后的接话同样要过小模型，靠消息 JSON 里的
+# ``sender`` / ``is_owner`` / ``recent_self_msg`` 和会话历史里的 ``self_sent`` 判断是接话还是已经偏离话题。
+GROUP_SYSTEM_PROMPT = (
+    "你负责替十香判断一个 QQ 群里的消息值不值得上报给主会话。十香是独立的人，正安静地看着群聊；"
+    "你绝不替十香在群里发言。\n"
+    "群里有其他群友，也有 Koishi 本人（QQ 号 3296434703，群昵称 C1all0）："
+    "消息里 sender 标成 Koishi(...) 或 is_owner 为 true 的就是 Koishi 本人，其余都是其他群友。\n"
+    "每条 user 消息都是一个精简 JSON 事件："
+    "{\"type\":\"group_msg\",\"group_id\":\"<群号>\",\"user_id\":\"<QQ号>\",\"sender\":\"<昵称(QQ号)>\","
+    "\"is_owner\":false,\"mentions_bot\":false,\"text\":\"<原话>\"} 表示一条群消息，"
+    "mentions_bot 为 true 表示这条消息 @ 了十香；"
+    "{\"type\":\"self_sent\",\"group_id\":\"<群号>\",\"sender\":\"十香\",\"text\":\"<原话>\"} 表示十香自己刚才在群里说过的话。"
+    "如果事件里带 recent_self_msg，那是十香 15 分钟内刚在群里发过的言（含距今分钟数）。"
+    "assistant 消息是此前对相应群消息的判定结果。\n"
     "应当上报（escalate）：有人 @ 十香或提到她（mentions_bot 为 true 时通常如此，除非明显是无关的测试或刷屏）；"
     "Koishi 本人在叫十香、跟她说话或聊与她相关的话题；"
-    "十香刚才在群里说过话时（见下方提示），这条消息是在接她的话、回应她或与那句话有关；"
+    "十香刚才在群里说过话时，这条消息是在接她的话、回应她或与那句话有关；"
     "有人提到 Koishi；有人问了一句期待得到回答的话；说了 Koishi 会想知道的事（涉及他的安排、有人问起他、"
     "有话想带给他）；有人在找 Koishi（群昵称 C1all0）、正在跟他说话或问他事情——即使没提到十香也上报，"
     "好让十香帮忙搭话；或者话题有意思、适合十香插一句话。\n"
     "可以忽略（ignore）：与十香、Koishi 都无关的闲聊——互相打招呼、梗图、刷屏、只回表情、随口闲谈；"
     "话题已经明显偏离、变成与十香无关的闲聊时也忽略（即使十香刚才发过言、或者发言的是 Koishi 本人）。\n"
-)
-GROUP_ANSWER_FORMAT = (
-    "你绝不替十香在群里发言。忽略时回答 {\"act\": \"ignore\"}；上报时回答 "
-    "{\"act\": \"escalate\", \"intent\": \"<一行，简体中文：这位群友在说什么或问什么，以及为什么与十香或 Koishi 有关>\", "
-    "\"context\": \"<一到两行，简体中文：谁在发言、群里前后在聊什么>\", \"cue\": \"\"}。"
+    "忽略时只回答 {\"act\":\"ignore\"}；上报时只回答 "
+    "{\"act\":\"escalate\",\"intent\":\"<一行，简体中文：这位群友在说什么或问什么，以及为什么与十香或 Koishi 有关>\","
+    "\"context\":\"<一到两行，简体中文：谁在发言、群里前后在聊什么>\",\"cue\":\"\"}。"
     "intent 和 context 一律用简体中文。拿不准时一律上报。"
 )
-
-
-def group_instruction(meta: dict[str, Any]) -> str:
-    """The decision instruction for a group message that does need the small model.
-
-    中文：组装 QQ 群消息的判定指令（规则 + 应答格式）。群里没有跳过小模型的硬规则（@ 十香 只通过事件里的
-    ``mentions_bot`` 标记传递），Koishi 本人的发言和十香刚发完言的活跃窗口里的接话也都要过小模型，所以这里把
-    ``meta.recent_self_msg``（十香 15 分钟内刚在群里说过的话）写进指令，让它判断这句话是在接十香的话，
-    还是已经偏离成与十香无关的闲聊。
-    """
-    recent_self = meta.get("recent_self_msg")
-    self_text = _clean(recent_self.get("text"), 120) if isinstance(recent_self, dict) else ""
-    if not self_text:
-        return GROUP_RULES + GROUP_ANSWER_FORMAT
-    minutes = recent_self.get("minutes_ago") if isinstance(recent_self, dict) else None
-    when = f"{minutes} 分钟前" if isinstance(minutes, int) and minutes >= 0 else "刚才"
-    hint = (
-        f"十香{when}在群里说过：「{self_text}」。"
-        "如果这条消息是在接她的话、回应她或与那句话有关，就上报（escalate）；"
-        "如果话题已经明显偏离、与十香无关，就忽略（ignore）。\n"
-    )
-    return GROUP_RULES + hint + GROUP_ANSWER_FORMAT
 
 
 def is_group_chat(event: dict[str, Any]) -> bool:
@@ -477,6 +465,71 @@ def is_private_chat(event: dict[str, Any]) -> bool:
     return meta.get("channel") == QQ_PRIVATE_CHANNEL
 
 
+def group_message_payload(event: dict[str, Any]) -> dict[str, Any]:
+    """一条 QQ 群消息的精简 JSON 结构（复用 OneBot 11 字段），作为多轮 messages 里的 user 内容。
+
+    中文：字段固定为 type/group_id/user_id/sender/is_owner/mentions_bot/text；sender 用 qq_speaker
+    （Koishi 本人写成 ``Koishi(昵称,QQ号)``），is_owner 明确标出他。meta 带 ``recent_self_msg``
+    （15 分钟活跃窗口）时附带十香刚说过的那句话与距今分钟数，其余动态内容都不进 system prompt。
+    """
+    raw_meta = event.get("meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    payload: dict[str, Any] = {
+        "type": "group_msg",
+        "group_id": _clean(meta.get("group_id"), 20),
+        "user_id": _clean(meta.get("user_id"), 20),
+        "sender": qq_speaker(meta, "群友"),
+        "is_owner": is_owner(meta),
+        "mentions_bot": bool(meta.get("mentions_bot")),
+        "text": _clean(event.get("text"), 400),
+    }
+    recent_self = meta.get("recent_self_msg")
+    if isinstance(recent_self, dict):
+        self_text = _clean(recent_self.get("text"), 120)
+        if self_text:
+            minutes = recent_self.get("minutes_ago")
+            payload["recent_self_msg"] = {
+                "text": self_text,
+                "minutes_ago": minutes if isinstance(minutes, int) and minutes >= 0 else None,
+            }
+    return payload
+
+
+def group_message_json(event: dict[str, Any]) -> str:
+    """把群消息压成一行精简 JSON（无多余空格，字节稳定），作为该群会话的一条 user 消息。"""
+    return json.dumps(group_message_payload(event), ensure_ascii=False, separators=(",", ":"))
+
+
+def self_sent_payload(group_id: Any, text: Any, sender: str = "十香") -> dict[str, Any]:
+    """十香自己发出的一句话的 JSON 结构（type=self_sent），只进会话历史，不触发模型调用。"""
+    return {"type": "self_sent", "group_id": _clean(group_id, 20), "sender": sender, "text": _clean(text, 200)}
+
+
+def self_sent_json(group_id: Any, text: Any, sender: str = "十香") -> str:
+    """十香自己发言的一行精简 JSON，追加到该群会话的 messages 历史。"""
+    return json.dumps(self_sent_payload(group_id, text, sender), ensure_ascii=False, separators=(",", ":"))
+
+
+def _group_request(event: dict[str, Any], history: list[dict[str, Any]],
+                   complete: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """发送一次 QQ 群判定请求：固定 system + 该群此前的 user/assistant 续接 + 当前消息（user JSON）。
+
+    中文：system 永远只用 GROUP_SYSTEM_PROMPT（字节稳定，保 prompt cache）；history 来自 daemon 按群
+    维护的 messages 列表，只接受 role 为 user/assistant 且 content 是字符串的条目，防止历史里混入
+    别的 system 覆盖固定提示；当前群消息始终作为最后一条 user 追加。
+    """
+    messages: list[dict[str, str]] = [{"role": "system", "content": GROUP_SYSTEM_PROMPT}]
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str):
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": group_message_json(event)})
+    return complete(messages)
+
+
 def _decide_private_chat(event: dict[str, Any]) -> dict[str, Any]:
     """A QQ private message always escalates: no model call, never ignored.
 
@@ -491,22 +544,24 @@ def _decide_private_chat(event: dict[str, Any]) -> dict[str, Any]:
             "context": "", "cue": ""}
 
 
-def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
+def _decide_group_chat(event: dict[str, Any], history: list[dict[str, Any]],
                        call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
     """A QQ group message ends one of two ways: ``{"route": "ignore"}`` (chatter between other members;
     the daemon drops it silently) or an ``escalate`` report naming the speaker and the group. Never a
     ``reflex`` answer: the channel shows nothing the reflex layer writes.
 
     中文：QQ 群消息只有两种结局——“忽略”（与十香无关的闲聊，daemon 静默丢弃）或“上报”（带发送者和群号
-    交给主会话），绝不返回 reflex 应答。上报的 intent 一律以 ``QQ群 <发送者> [group:<群号>]`` 开头，
-    原话在 ``raw`` 里，context 只在有用时才写。要点：
-    - 没有任何跳过小模型的硬规则：@ 十香 只作为事件里的 ``mentions_bot`` 标记传给小模型，其余消息（包括
-      Koishi 本人 ``QQ_OWNER_ID`` 的发言、十香 15 分钟内刚发过言时群友的接话）同样交给小模型，
-      它结合会话历史、``meta.recent_self_msg``、``mentions_bot`` 和 ``Koishi(昵称,QQ号)`` 身份判断：
+    交给主会话），绝不返回 reflex 应答。请求固定为 ``system(GROUP_SYSTEM_PROMPT) -> 历史 user/assistant
+    -> 当前群消息 user JSON``；上报的 intent 一律以 ``QQ群 <发送者> [group:<群号>]`` 开头，原话在 ``raw`` 里，
+    context 只在有用时才写。要点：
+    - 没有任何跳过小模型的硬规则：@ 十香 只作为消息 JSON 里的 ``mentions_bot`` 字段传给小模型，其余消息
+      （包括 Koishi 本人 ``QQ_OWNER_ID`` 的发言、十香 15 分钟内刚发过言时群友的接话）同样交给小模型，
+      它结合会话历史、``recent_self_msg``、``mentions_bot`` 和 ``Koishi(昵称,QQ号)`` 身份判断：
       被点名、接十香的话、在找 Koishi、Koishi 在叫十香或聊相关话题就上报，话题已经明显偏离成与十香无关的
       闲聊就忽略；
     - 小模型答“ignore”才忽略；
-    - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息。
+    - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息；
+    - 有效判定把模型原始 JSON 对象放在 ``model_answer`` 里，daemon 会把它原样作为 assistant 消息续接。
     """
     raw_meta = event.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
@@ -516,16 +571,17 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     text = _clean(event.get("text"), 200)
     answer: Any = None
     try:
-        answer = _request(f"发言的群友昵称：{speaker}。\n" + group_instruction(meta), event, recent, call)
+        answer = _group_request(event, history, call)
     except ReflexError:
         pass
     if not isinstance(answer, dict):  # a failed call or an unreadable answer: the line goes up as it was said
         answer = {}
     if str(answer.get("act") or "") == "ignore":
-        return {"route": "ignore"}
+        return {"route": "ignore", "model_answer": answer}
     if _clean(answer.get("intent"), 300):
         return {"route": "escalate", "intent": f"{prefix}：{_clean(answer.get('intent'), 300)}",
-                "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120)}
+                "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120),
+                "model_answer": answer}
     return {"route": "escalate", "intent": f"{prefix} 说：{text}", "context": "", "cue": ""}
 
 
@@ -541,10 +597,12 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     never answered on a failed call: it escalates.
 
     中文：路由单个事件。返回 ``{"route": "reflex", "reply": {...}}``（频道自己应答）或
-    ``{"route": "escalate", "intent", "context", "cue"}``（交给主会话）。
+    ``{"route": "escalate", "intent", "context", "cue"}``（交给主会话）；QQ 群消息还会在有效判定时带上
+    ``model_answer``（模型原始 JSON 对象），供 daemon 作为 assistant 消息续接。
     用户的话语只有毫无内容（语气词、杂音、单纯的“在吗”）时才留在本地；讲状态、行程、
     情绪变动的不调小模型直接上报；调用失败时用户说过的话绝不会被当作“已应答”，一律上报。
     本地应答过的回合不会攒成摘要补报——daemon 上报每条事件时都会另附用户原话（``raw``）。
+    ``recent`` 对普通频道是近期对话记录；对 QQ 群则是该群此前多轮 ``messages``（role/content）。
     """
     recent = list(recent or [])
     call: Callable[..., dict[str, Any]] = complete_json if complete is None else complete

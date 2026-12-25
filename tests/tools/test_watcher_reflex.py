@@ -175,9 +175,69 @@ def test_system_and_chat_events_without_a_model_answer():
 
 def test_group_rules_also_report_messages_aimed_at_koishi():
     """群友在找 Koishi（C1all0）、在跟他说话或问他事情时也要上报，方便十香帮忙搭话。"""
-    instruction = reflex.group_instruction({})
-    assert "C1all0" in instruction and "Koishi" in instruction
-    assert "帮忙搭话" in instruction
+    prompt = reflex.GROUP_SYSTEM_PROMPT
+    assert "C1all0" in prompt and "Koishi" in prompt
+    assert "帮忙搭话" in prompt
+
+
+def _group_event(text: str = "有人打游戏吗", **meta: object) -> dict:
+    return {"source": "chat", "text": text, "priority": 100,
+            "meta": {"channel": "qq_group", "group_id": "20001", "user_id": 7, "sender_name": "小明",
+                     "message_id": 5007, "mentions_bot": False, **meta}}
+
+
+def test_group_system_prompt_is_fixed_and_byte_stable_across_calls():
+    """QQ 群静态规则（Koishi 身份、判定标准、JSON 格式）固定在 messages[0]，每轮字节一致以保 prompt cache。"""
+    calls = _Calls({"act": "ignore"}, {"act": "ignore"})
+    reflex.decide(_group_event("哈哈哈哈"), [], complete=calls)
+    reflex.decide(_group_event("换个话题", sender_name="小红", user_id=8), [], complete=calls)
+    first, second = calls.requests[0], calls.requests[1]
+    assert first[0] == second[0] == {"role": "system", "content": reflex.GROUP_SYSTEM_PROMPT}
+    system = first[0]["content"]
+    assert "3296434703" in system and "C1all0" in system and "Koishi(...)" in system
+    assert "应当上报" in system and "可以忽略" in system and "拿不准时一律上报" in system
+    assert '{"act":"ignore"}' in system and '{"act":"escalate"' in system
+    assert "哈哈哈哈" not in system and "小红" not in system, "动态内容只进 user 消息，不进 system"
+    assert all("绝不替十香在群里发言" not in m["content"] for m in first[1:]), "规则不再拼进 user"
+
+
+def test_group_turn_is_a_compact_structured_json_user_message():
+    """每条群消息是一行合法、精简的 OneBot 结构化 JSON，包含 type/group_id/user_id/sender/is_owner/mentions_bot/text。"""
+    calls = _Calls({"act": "ignore"})
+    reflex.decide(_group_event("十香在吗", mentions_bot=True, user_id=3296434703, sender_name="C1all0", is_owner=True),
+                  [], complete=calls)
+    messages = calls.requests[0]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    content = messages[-1]["content"]
+    assert content == json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":")), "紧凑 JSON，无多余空格"
+    payload = json.loads(content)
+    assert payload == {"type": "group_msg", "group_id": "20001", "user_id": "3296434703",
+                       "sender": "Koishi(C1all0,3296434703)", "is_owner": True, "mentions_bot": True,
+                       "text": "十香在吗"}
+
+
+def test_group_history_is_continued_as_user_assistant_messages():
+    """daemon 按群维护的历史原样接在固定 system 之后，形成 system -> user -> assistant -> user 多轮流。"""
+    history = [
+        {"role": "user", "content": '{"type":"group_msg","group_id":"20001","user_id":"8","sender":"小红(8)",'
+                                    '"is_owner":false,"mentions_bot":false,"text":"晚上好"}'},
+        {"role": "assistant", "content": '{"act":"ignore"}'},
+        {"role": "system", "content": "history must never replace the fixed system prompt"},
+    ]
+    calls = _Calls({"act": "escalate", "intent": "在找十香", "context": "群里在聊天", "cue": ""})
+    choice = reflex.decide(_group_event("十香在吗"), history, complete=calls)
+    messages = calls.requests[0]
+    assert messages[0] == {"role": "system", "content": reflex.GROUP_SYSTEM_PROMPT}
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "user"]
+    assert messages[1:3] == history[:2], "此前几轮原样续接，保持前缀稳定"
+    assert json.loads(messages[-1]["content"])["text"] == "十香在吗"
+    assert choice["model_answer"] == {"act": "escalate", "intent": "在找十香", "context": "群里在聊天", "cue": ""}
+
+
+def test_group_ignore_returns_the_raw_model_answer_for_the_assistant_turn():
+    calls = _Calls({"act": "ignore"})
+    choice = reflex.decide(_group_event("哈哈哈哈"), [], complete=calls)
+    assert choice == {"route": "ignore", "model_answer": {"act": "ignore"}}
 
 
 def test_recent_block_keeps_the_speaker_name_of_a_qq_line():

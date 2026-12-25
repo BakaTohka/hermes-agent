@@ -19,8 +19,11 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 反射层应答直接在频道呈现，或把需要主会话记忆的事件写一行到 ``spool``，由 gateway 唤醒主会话；
 每条上报都附上用户说出口的原文（``raw``）。本地应答过的回合只留在频道上，不攒摘要、不周期补报。
 近期对话历史按会话隔离（``qq_group:<群号>`` / ``qq_private:<QQ号>`` / ``tohka``），每个会话各留最近几条。
-QQ 的每条记录带发送者昵称和 QQ 号（``[<昵称>(<QQ号>)] <正文>``），Koishi 本人写成 ``[Koishi(<昵称>,<QQ号>)]``，
-十香自己发出去的话写成 ``[十香] <正文>``——它们只进历史，绝不交给小模型判定；不同群和私信之间不会串台。
+QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最近 ``GROUP_MESSAGES_LIMIT`` 条消息以内）：
+每条群消息是一条精简 JSON 的 ``user`` 消息，十香自己发出的话是 ``{"type":"self_sent",...}`` 的 ``user`` 消息
+（只入历史、不触发模型调用），小模型返回的原始 JSON 判定作为紧随其后的 ``assistant`` 消息续接；超过上限时
+一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。QQ 私信与 tohka 频道仍用旧的近期对话
+记录格式（``self._history``），行为不变；不同群和私信之间不会串台。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
 设计边界：没有回合预算，也没有子代理停滞监控——没有事件就不调模型；单个事件处理失败只计数并跳过，
 不会让 daemon 退出。``stop`` 即来自 ``watcher_tool`` 的 SIGTERM，daemon 随后写出 ``state: stopped`` 并退出。
@@ -45,6 +48,11 @@ HISTORY_SESSIONS = 64
 HEARTBEAT_S = 15.0
 FAILURE_SLEEP_S = 1.0
 _TOKEN_ENV = "TOHKA_MCP_TOKEN"
+
+# QQ 群会话的 messages 上限与裁剪水位：超过 LIMIT 条消息时一次性裁掉最早的若干完整轮次，降到 KEEP 条以下。
+# 批量裁剪（而不是每来一条裁一条）让剩余消息的前缀在多次调用间保持稳定，prompt cache 才能持续命中。
+GROUP_MESSAGES_LIMIT = 20
+GROUP_MESSAGES_KEEP = 12
 
 # 以文件方式运行时（daemon 从仓库根目录启动）__package__ 为空，需要手动把仓库根目录加入导入路径。
 if __package__ in (None, ""):  # run as a file by a daemon launched from the checkout root
@@ -91,8 +99,10 @@ class WatcherDaemon:
         self._clock = clock
         self._mono = mono
         self._stopping = asyncio.Event()
-        # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_group:123": [...], "qq_private:7": [...]}。
+        # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_private:7": [...]}（QQ 群改用下面的 _messages）。
         self._history: dict[str, list[dict[str, Any]]] = {}
+        # QQ 群会话的多轮 messages（role/content），按 qq_group:<群号> 隔离，保持 system 之后的 user/assistant 续接。
+        self._messages: dict[str, list[dict[str, str]]] = {}
         # last_sent.json 同步状态：每个会话键已同步到的发送时间戳，以及不再回放的时间下限。
         self._self_synced: dict[str, float] = {}
         self._self_sync_floor = clock() - qq.SELF_ACTIVE_WINDOW_S
@@ -166,13 +176,91 @@ class WatcherDaemon:
         self._history_push(key, {"source": self._qq.SELF_SOURCE,
                                  "text": f"[{self._qq.SELF_NAME}] {text}", "zh": ""})
 
+    def _is_group_key(self, key: str) -> bool:
+        """该会话键是不是 QQ 群会话（``qq_group:<群号>``）。"""
+        return key.startswith(f"{self._reflex.QQ_CHANNEL}:")
+
+    def _trim_group_messages(self, messages: list[dict[str, str]]) -> None:
+        """超过上限时一次性裁掉最早的若干完整轮次，降到 GROUP_MESSAGES_KEEP 以下。
+
+        中文：每次从队首删到下一个 user 消息（一轮的起点）之前，保证裁剪后仍以 user 开头；
+        批量裁剪让剩余消息的前缀在多次调用间保持稳定，prompt cache 不必每轮整段重算。
+        """
+        while len(messages) > GROUP_MESSAGES_KEEP:
+            cut = 1
+            while cut < len(messages) and messages[cut].get("role") != "user":
+                cut += 1
+            if cut >= len(messages):
+                messages.clear()
+                break
+            del messages[:cut]
+
+    def _messages_append(self, key: str, role: str, content: str) -> None:
+        """向 QQ 群会话的 messages 列表追加一条 user/assistant 消息，并按上限裁剪最早的轮次。
+
+        中文：会话数超过 HISTORY_SESSIONS 时丢掉最久没用到的那个（LRU 顺序，把刚用到的移到末尾）。
+        """
+        messages = self._messages.pop(key, None)
+        if messages is None:
+            if len(self._messages) >= HISTORY_SESSIONS:
+                self._messages.pop(next(iter(self._messages)), None)
+            messages = []
+        self._messages[key] = messages
+        messages.append({"role": role, "content": content})
+        if len(messages) > GROUP_MESSAGES_LIMIT:
+            self._trim_group_messages(messages)
+
+    def _append_group_self(self, key: str, text: Any) -> None:
+        """把十香自己在群里说的一句话以 ``{"type":"self_sent",...}`` 的 user JSON 追加进该群 messages。
+
+        中文：回显和 last_sent 同步可能各报一次同一句话，末尾已经是一模一样的 self_sent 时跳过；
+        空文本跳过。只写 messages，不触发 decide、不计数、不写 spool。
+        """
+        text = " ".join(str(text or "").split())[:200]
+        if not text:
+            return
+        group_id = key.split(":", 1)[1] if ":" in key else ""
+        content = self._reflex.self_sent_json(group_id, text, sender=self._qq.SELF_NAME)
+        messages = self._messages.get(key) or []
+        if messages and messages[-1].get("role") == "user" and messages[-1].get("content") == content:
+            return
+        self._messages_append(key, "user", content)
+
+    def _append_self_message(self, session: str, text: Any) -> None:
+        """按会话类型记录十香自己的发言：群聊进多轮 messages，私聊/其它频道保持旧的 [十香] 历史。"""
+        if self._is_group_key(session):
+            self._append_group_self(session, text)
+        else:
+            self._history_push_self(session, text)
+
+    def _append_group_assistant(self, key: str, choice: dict[str, Any]) -> None:
+        """把这一轮小模型的原始 JSON 判定作为 assistant 消息紧跟在该轮 user 后面入栈。
+
+        中文：优先用 reflex 返回的 ``model_answer``（模型原始 JSON 对象）；注入的 decide 没有这个字段时，
+        按 route 还原成 ``{"act":"ignore"}`` 或 ``{"act":"escalate",...}``，保证续接格式统一。
+        """
+        if not isinstance(choice, dict):
+            return
+        answer = choice.get("model_answer")
+        if not isinstance(answer, dict):
+            route = choice.get("route")
+            if route == "ignore":
+                answer = {"act": "ignore"}
+            elif route == "escalate":
+                answer = {"act": "escalate", "intent": str(choice.get("intent") or ""),
+                          "context": str(choice.get("context") or ""), "cue": str(choice.get("cue") or "")}
+            else:
+                return
+        self._messages_append(key, "assistant", json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
+
     def _sync_self_messages(self, now: float | None = None) -> None:
-        """把 ``last_sent.json`` 里十香刚发出去的话补进对应会话的 history（``[十香] <正文>``）。
+        """把 ``last_sent.json`` 里十香刚发出去的话补进对应会话的历史。
 
         中文：主会话通过 watcher 工具发言时，OneBot 不一定把机器人自己的回显推回来；这里读 qq 的
-        ``last_sent.json``，把发送时间晚于该会话上次同步的记录写进 ``qq_group:<群号>`` /
-        ``qq_private:<QQ号>`` 的历史，小模型才能看到十香刚才说了什么、群友又在回什么。
-        只写 history，绝不触发 decide；文件读不到、写坏了、记录不完整都静默跳过，不影响任何一条消息。
+        ``last_sent.json``，把发送时间晚于该会话上次同步的记录写进 ``qq_group:<群号>``（self_sent
+        JSON 的 user 消息）/ ``qq_private:<QQ号>``（旧的 [十香] 历史），小模型才能看到十香刚才说了什么、
+        群友又在回什么。只写历史，绝不触发 decide；文件读不到、写坏了、记录不完整都静默跳过，
+        不影响任何一条消息。
         """
         now = self._clock() if now is None else now
         try:
@@ -193,7 +281,7 @@ class WatcherDaemon:
             self._self_synced[str(key)] = ts
             session = f"qq_private:{str(key).split(':', 1)[1]}" if str(key).startswith("private:") \
                 else f"qq_group:{key}"
-            self._history_push_self(session, text)
+            self._append_self_message(session, text)
 
     async def handle(self, event: dict[str, Any]) -> str:
         """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"``, ``"self"`` or ``"failed"``:
@@ -212,9 +300,10 @@ class WatcherDaemon:
         started = self._mono()
         self.last_event_at = self._clock()
         key = self._session_key(event)  # 该事件所属会话的历史键，决定带哪一段近期对话给小模型
+        is_group = self._is_group_key(key)  # QQ 群会话走多轮 messages 续接，其它频道保持旧历史
         if source == self._qq.SELF_SOURCE:
             # 十香自己发的消息（回显）：只进该会话的历史，不判定、不上报、不在频道应答。
-            self._history_push_self(key, event.get("text"))
+            self._append_self_message(key, event.get("text"))
             self.handled.append({"source": source, "outcome": "self"})
             del self.handled[:-50]
             _log(f"event source=self outcome=self in {self._mono() - started:.2f}s "
@@ -223,7 +312,15 @@ class WatcherDaemon:
         try:
             # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
             self._sync_self_messages()
-            choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
+            if is_group:
+                # 当前群消息先作为 user JSON 入栈；传给 decide 的是此前历史（不含当前条），
+                # reflex 会拼上固定 system 和当前 user，返回后把原始判定作为 assistant 续接。
+                self._messages_append(key, "user", self._reflex.group_message_json(event))
+                history = list(self._messages.get(key, [])[:-1])
+                choice = await asyncio.to_thread(self._decide_fn, event, history)
+                self._append_group_assistant(key, choice)
+            else:
+                choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
             if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
                 reply = choice["reply"]
                 await self.adapter.present(reply, pet=source == "pet")
@@ -253,10 +350,12 @@ class WatcherDaemon:
             self.last_error = type(exc).__name__
             outcome = "failed"
         # 只把用户/聊天来源的事件（以及被反射层应答时的十香台词）记入该会话的最近窗口，供下一次判定参考。
-        if source in ("user", "chat"):
-            self._history_push(key, {"source": source, "text": self._history_line(event)[:200], "zh": outcome})
-        if outcome == "reflex" and source in ("user", "chat"):
-            self._history_push("tohka", {"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
+        # QQ 群会话已经在上面以 user/assistant messages 续接，不再写旧的 _history 记录。
+        if not is_group:
+            if source in ("user", "chat"):
+                self._history_push(key, {"source": source, "text": self._history_line(event)[:200], "zh": outcome})
+            if outcome == "reflex" and source in ("user", "chat"):
+                self._history_push("tohka", {"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
         self.handled.append({"source": source, "outcome": outcome})
         del self.handled[:-50]
         # 脱敏日志：只有来源、结果、耗时和计数，没有事件文本。

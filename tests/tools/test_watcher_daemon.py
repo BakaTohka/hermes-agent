@@ -294,6 +294,33 @@ async def test_turns_answered_locally_never_wake_the_main_session(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_qq_group_messages_stay_out_of_the_tohka_and_private_history(tmp_path):
+    """QQ 群走多轮 messages 续接；tohka 与 qq_private 仍用旧的近期对话记录，互不串台。"""
+    seen: list[tuple[dict, list[dict]]] = []
+
+    def decide(event, recent):
+        seen.append((event, recent))
+        return {"route": "escalate", "intent": "x"}
+
+    daemon, _ = _daemon(tmp_path, [], decide)
+    group = {"source": "chat", "text": "十香在吗", "priority": 100,
+             "meta": {"channel": "qq_group", "group_id": 20001, "user_id": 7, "sender_name": "小明",
+                      "mentions_bot": False, "is_owner": False}}
+    assert await daemon.handle(group) == "escalate"
+    assert seen[-1][1] == []
+    assert [m["role"] for m in daemon._messages["qq_group:20001"]] == ["user", "assistant"]
+    assert daemon._history == {}, "群消息不再写入旧的 _history"
+    assert await daemon.handle({"source": "user", "text": "你好"}) == "escalate"
+    assert daemon._history["tohka"][0]["text"] == "你好"
+    assert "qq_group:20001" not in daemon._history
+    private = {"source": "chat", "text": "私信", "priority": 100,
+               "meta": {"channel": "qq_private", "user_id": 9, "sender_name": "小红"}}
+    assert await daemon.handle(private) == "escalate"
+    assert daemon._history["qq_private:9"][0]["text"] == "[小红(9)] 私信"
+    assert "qq_private:9" not in daemon._messages, "私信不进入群多轮 messages"
+
+
+@pytest.mark.asyncio
 async def test_a_heartbeat_does_not_cancel_the_fetch_in_flight(tmp_path):
     class _CountingAdapter(_FakeAdapter):
         cancelled = 0

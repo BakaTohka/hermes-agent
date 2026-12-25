@@ -275,6 +275,25 @@ def test_send_posts_to_the_named_group_to_a_private_chat_or_to_the_only_whitelis
         assert record["20002"]["text"] == "@8" and "private:778899" in record
 
 
+def test_a_sent_group_line_reaches_the_daemons_multi_turn_messages(tmp_path, monkeypatch):
+    """watcher send 写入 last_sent.json 后，daemon 同步时把十香的话作为 self_sent JSON 的 user 消息补进该群 messages。"""
+    from tests.tools.test_watcher_qq import FakeOneBot, served
+    from tools.watchers import reflex
+    from tools.watchers.daemon import WatcherDaemon
+
+    bot = FakeOneBot(token=_TOKEN_QQ)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        assert _call("send", kind="qq", target="20001", text="大家晚上好")["ok"] is True
+        assert json.loads(path.read_text(encoding="utf-8"))["20001"]["text"] == "大家晚上好"
+    daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=object(),
+                           decide=lambda event, recent: {"route": "ignore"})
+    daemon._sync_self_messages()
+    assert daemon._messages["qq_group:20001"] == [
+        {"role": "user", "content": reflex.self_sent_json("20001", "大家晚上好")}]
+    assert daemon._history == {}, "群里的 self_sent 只进多轮 messages，不写旧的 _history"
+
+
 def test_the_schema_offers_send_and_the_handler_passes_its_arguments_through(monkeypatch):
     props = registry.get_schema("watcher")["parameters"]["properties"]
     assert props["action"]["enum"] == ["start", "stop", "status", "send"]
