@@ -89,6 +89,10 @@ PERSONA = (
     "filler, no kaomoji, no explanation of your own behaviour, no asking what to talk about. Japanese often "
     "ends on のだ／ぞ and opens with a sound (む、うむ、おお、なに) on about one line in three, varying it. "
     "Chinese ends on a plain verdict, with a cute particle (~、啦、喵) only now and then. "
+    # 上报主会话的 intent / context 锁定简体中文：主会话被这两行唤醒，中英混杂会让唤醒行难以卒读。
+    "When you escalate to the main session, write the intent and the context in Simplified Chinese "
+    "(简体中文) only: whole sentences in Chinese, with English words of your own, mixed-language phrases "
+    "and Japanese kept out of both. Keep a name, a term or a quoted line exactly as the listener said it. "
     "Answer with ONE JSON object and nothing else."
 )
 
@@ -376,8 +380,9 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
         "a question, a story, a request, a feeling or a plan, first of all a change of state or schedule "
         "(leaving or coming home, sleep, a meal, feeling unwell, an appointment, someone waiting) or a "
         "shift of mood. If it escalates, reply as "
-        '{"act": "escalate", "intent": "<one line: what the listener wants or is telling>", '
-        '"context": "<one or two lines: the mood and what was just said>", '
+        # 上报主会话的 intent / context 一律用简体中文（见 PERSONA），不要中英混杂。
+        '{"act": "escalate", "intent": "<one line, in Simplified Chinese (简体中文): what the listener wants or is telling>", '
+        '"context": "<one or two lines, in Simplified Chinese (简体中文): the mood and what was just said>", '
         '"cue": "<optional: expression, gesture, gaze or camera the answer should start with, else empty>"}. '
         "If you answer it yourself, reply as " + ANSWER_SCHEMA + " When in doubt, escalate."
     )

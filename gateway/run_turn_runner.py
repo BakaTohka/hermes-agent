@@ -100,6 +100,27 @@ def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
 # proactive-pending-inject: end
 
 
+# living-memory-inject: start
+# 情绪余韵与每日记忆快照按「变化频率」放在两个不同的位置，两者都不改写历史消息：
+# - 余韵（随时会变）：只拼进「当轮」发给模型的消息，与主动消息附加块同一位置，随该条消息一起落盘；
+#   随消息原样落盘是刻意的——发送的内容与记录的内容一致，上一轮的整段往来才能继续命中前缀缓存。
+# - 快照（一天只变一次）：追加在系统提示词的最末尾（_combined_ephemeral_prompt），当天逐字节不变，
+#   既不占会话记录，也不会每轮让缓存失效。
+# 任何读取异常都静默降级为「不注入」，绝不能影响正常聊天。
+def _living_memory_part(part: str) -> str:
+    """取 living memory 注入内容的一部分：``"mood_line"`` 或 ``"snapshot_suffix"``；出错返回空串。"""
+    try:
+        from tools.living_memory import inject as _lm_inject
+        block = getattr(_lm_inject, part)()
+        if block:
+            logger.debug("living memory: %s attached (%d chars)", part, len(block))
+        return block
+    except Exception:
+        logger.debug("living memory: %s skipped", part, exc_info=True)
+        return ""
+# living-memory-inject: end
+
+
 
 
 # Log-record parity with the origin module.
@@ -1143,6 +1164,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             persist_override = clean_text
             ctx.message = api_text
         self._prepend_pending_note("_pending_model_notes")
+        # living-memory-inject：情绪余韵一行，只附加在当轮消息上（空消息不注入，免得模型只收到余韵
+        # 而没有可回应的用户消息）。它随这条用户消息原样落盘：发送内容与记录内容一致，缓存才不会被打破。
+        mood_line = _living_memory_part("mood_line")
+        if mood_line and isinstance(ctx.message, str) and ctx.message.strip():
+            ctx.message = mood_line + "\n\n" + ctx.message
         # Approach 1: 主动消息走会话外 pending 文件，附加到这条新用户消息的 content
         proactive_block = _consume_pending_proactive(ctx.session_key)
         if proactive_block and isinstance(ctx.message, str):
@@ -1429,6 +1455,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         ):
             if extra:
                 combined = (combined + "\n\n" + extra).strip()
+        # living-memory-inject：每日记忆快照追加在系统提示词最末尾。快照一天只生成一次，当天这段文本
+        # 逐字节不变，前缀缓存照常命中；也不像拼进每条用户消息那样在会话记录里重复堆积。
+        # 快照变了（跨天重新生成）时配置签名随之变化，网关会重建本会话的 agent——一天最多一次。
+        snapshot = _living_memory_part("snapshot_suffix")
+        if snapshot:
+            combined = (combined + "\n\n" + snapshot).strip() if combined else snapshot
         return combined
 
     def _append_auto_media_tags(self, final_response: str, result, agent_history, history_media_paths) -> str:

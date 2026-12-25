@@ -6,6 +6,7 @@
   权重够低只归档、永不删除；每天生成一份常驻快照。
 - ``bridge.py``：``memory`` 工具的适配层，把 ``target="decay"`` / ``"mood"`` 的操作翻译成
   上面两个引擎的调用。
+- ``inject.py``：每轮对话的自动注入（余韵一行 + 每日快照），由网关分别接到当轮用户消息与系统提示词末尾。
 
 数据目录默认是 ``<HERMES_HOME>/workspace/living_memory``，可用环境变量 ``LIVING_MEMORY_DIR`` 覆盖。
 两个引擎也都能脱离工具、以 ``python3 -m tools.living_memory.<模块>`` 单独运行。

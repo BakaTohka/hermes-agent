@@ -296,6 +296,19 @@ def render_line(state: dict, now_dt: datetime | None = None) -> str:
     return "".join(parts)
 
 
+def render_mood(data_dir_override=None, now_dt: datetime | None = None) -> str:
+    """读取当前余韵并渲染成一行自然语言，供网关每轮注入对话；处于基线时返回空字符串。
+
+    只读、不写盘：对话路径上的注入绝不修改 mood.json（回落结算留给 set / ease 等写入操作）。
+    文件缺失、损坏或任何读取异常都返回空字符串——注入是锦上添花，绝不能影响正常聊天。
+    """
+    try:
+        state = load_mood(data_dir(data_dir_override) / "mood.json")
+        return render_line(state, now_dt)
+    except Exception:
+        return ""
+
+
 # ---------- 命令行 ----------
 
 def _load_for_write(path: Path) -> dict:

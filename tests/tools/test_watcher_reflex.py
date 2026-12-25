@@ -123,6 +123,17 @@ def test_the_filter_is_told_to_keep_only_lines_that_mean_nothing():
     assert "however casual it sounds" in sent, "a statement, question, feeling or plan goes to the main session"
 
 
+def test_the_filter_is_told_to_report_to_the_main_session_in_simplified_chinese():
+    """上报主会话的 intent / context 锁定简体中文：系统提示与当次指令里都要写明，不能中英混杂。"""
+    calls = _Calls({"ja": "むう", "zh": "唔", "expr": "通常"})
+    reflex.decide(_event("user", "今天写的那个函数总算跑通了"), [], complete=calls)
+    system, instruction = calls.requests[0][0]["content"], calls.requests[0][-1]["content"]
+    assert "Simplified Chinese" in system and "简体中文" in system
+    assert "intent and the context" in system, "the rule names the two fields the main session reads"
+    assert "Simplified Chinese (简体中文)" in instruction
+    assert instruction.count("Simplified Chinese (简体中文)") == 2, "both the intent and the context field"
+
+
 def test_system_and_chat_events_without_a_model_answer():
     calls = _Calls(error=reflex.ReflexError("HTTP 500"))
     assert reflex.decide(_event("system", "[系统急停] Ctrl+Shift+Backspace"), [], complete=calls)["route"] == "escalate"
