@@ -185,6 +185,32 @@ def test_the_daemon_gets_the_token_through_its_environment_only(tmp_path, monkey
     assert "TOHKA_MCP_TOKEN" not in calls["env"], "an empty token is not inherited from this process either"
 
 
+def test_start_creates_a_state_directory_that_does_not_exist_yet(tmp_path, monkeypatch):
+    """A fresh hermes home has no ``watchers/<kind>/`` yet: the first start must create it
+    instead of failing to open daemon.log there (the FileNotFoundError that start used to report)."""
+    stub_gateway_intent_probe(monkeypatch)
+    real_popen = subprocess.Popen
+    seen = {}
+
+    def fake_popen(command, **kwargs):
+        seen["cwd"] = kwargs["cwd"]
+        return real_popen([sys.executable, "-c", "import time; time.sleep(0.01)"])
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    # Neither ``watchers/`` nor ``watchers/tohka/`` exists: the parent directory is missing too.
+    directory = tmp_path / "watchers" / "tohka"
+    assert not directory.exists()
+    process = watcher_tool._spawn_daemon("tohka", directory, "http://127.0.0.1:8000", "")
+    try:
+        assert directory.is_dir()
+        assert (directory / "daemon.log").is_file(), "the daemon's stderr log lives in the new directory"
+        assert seen["cwd"] == str(REPO_ROOT)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
 def test_the_tool_is_registered_and_reachable_through_the_delegation_toolset():
     entry = registry.get_entry("watcher")
     assert entry is not None and entry.toolset == "delegation"

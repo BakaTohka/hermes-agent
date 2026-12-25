@@ -209,6 +209,12 @@ def _spawn_daemon(kind: str, directory: Path, server_url: str, token: str) -> su
         env["TOHKA_MCP_TOKEN"] = token
     elif "TOHKA_MCP_TOKEN" in env:
         env.pop("TOHKA_MCP_TOKEN", None)
+    # The state directory is created here, not by the daemon: on a fresh home it does not exist
+    # yet, and opening daemon.log for append into a missing directory raises FileNotFoundError
+    # before the daemon could ever create it.
+    # 状态目录必须在这里创建，不能指望 daemon：全新的 hermes home 下它还不存在，
+    # 在不存在的目录里以追加方式打开 daemon.log 会直接抛 FileNotFoundError，daemon 根本没机会被拉起。
+    directory.mkdir(parents=True, exist_ok=True)
     log = open(directory / "daemon.log", "ab")
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                 cwd=str(root), env=env, start_new_session=True, close_fds=True)
