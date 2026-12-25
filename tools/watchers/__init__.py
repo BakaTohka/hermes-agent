@@ -23,8 +23,10 @@ from __future__ import annotations
 
 from typing import Any
 
-# kind -> adapter module. ``qq`` listens to the whitelisted QQ groups over OneBot 11 and never speaks.
-# 中文：kind -> 适配器模块。qq 监听白名单内的 QQ 群（OneBot 11），且自己绝不发言。
+# kind -> adapter module. ``qq`` listens to the whitelisted QQ groups over OneBot 11; its daemon never
+# speaks (only the main session sends, through the watcher tool's action="send").
+# 中文：kind -> 适配器模块。qq 监听白名单内的 QQ 群（OneBot 11），daemon 自己绝不发言
+# （只有主会话能通过 watcher 工具的 action="send" 发消息）。
 ADAPTER_MODULES = {"tohka": "tools.watchers.tohka", "qq": "tools.watchers.qq"}
 UNKNOWN_KIND = "Unknown watcher kind '{kind}'. Available: {kinds}."
 

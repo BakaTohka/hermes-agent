@@ -42,21 +42,41 @@ WATCHER_SCHEMA: dict[str, Any] = {
         "Run a zero-token always-on watcher for a live channel like the desktop avatar. "
         "It is a resident daemon, not a subagent: it answers simple touches and greetings itself "
         "and wakes you with one line, [WATCHER <kind>] {...}, for anything that needs your memory "
-        "or tools. Nothing to resume: the listener stays up until stopped."
+        "or tools. Nothing to resume: the listener stays up until stopped. "
+        "With action='send' and kind='qq' it posts one message to a QQ group or a QQ private chat."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "status"],
+                "enum": ["start", "stop", "status", "send"],
                 "description": "start the listener (returns at once; starting a running one changes nothing), "
-                               "stop it, or report whether it is up.",
+                               "stop it, report whether it is up, or send one message on QQ (kind='qq' only).",
             },
             "kind": {
                 "type": "string",
                 "enum": ["tohka", "qq"],
-                "description": "The channel to listen on. Only 'tohka' has a listener; 'qq' is reserved.",
+                "description": "The channel. 'tohka': the desktop avatar listener. 'qq': QQ over OneBot 11 "
+                               "(whitelisted groups and private chats), listening with start/status/stop and "
+                               "speaking with send.",
+            },
+            "target": {
+                "type": "string",
+                "description": "send only: where the message goes. A group number or 'group:<id>' posts to that "
+                               "QQ group (it must be in the group whitelist); 'private:<qq>' or 'user:<qq>' sends a "
+                               "direct message. Leave it out for a group only when the whitelist holds exactly one group.",
+            },
+            "text": {
+                "type": "string",
+                "description": "send only: the message body as plain text. Required unless segments is given.",
+            },
+            "segments": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "send only: OneBot 11 message segments, e.g. [{\"type\": \"at\", \"data\": {\"qq\": \"...\"}}, "
+                               "{\"type\": \"reply\", \"data\": {\"id\": \"...\"}}, {\"type\": \"image\", \"data\": {\"file\": \"...\"}}]. "
+                               "Sent as the message array; text, when also given, is appended as a final text segment.",
             },
         },
         "required": ["action", "kind"],
@@ -367,23 +387,55 @@ def _status(kind: str, **_: Any) -> str:
     return _result(ok=True, action="status", **_summary(kind, live))
 
 
-def watcher(action: str = "status", kind: str = "", **kwargs: Any) -> str:
-    """``watcher(action='start'|'stop'|'status', kind=...)``: one compact JSON object.
+def _send(kind: str, target: Any, text: Any, segments: Any) -> str:
+    """action='send'：向 QQ 群或私聊发一条消息，不要求 watcher 在运行，也不要求会话能接收上报。
 
-    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status；
+    中文：仅 kind="qq" 支持发送。target 写群号 / ``group:<id>`` 是群消息，``private:<qq>`` / ``user:<qq>``
+    是私信。target 省略时，只有群白名单恰好是 1 个群才自动取那一个群（白名单为空、``*`` 或有多个群时
+    不替模型猜目标）。目标不合法、群不在白名单、空正文、服务端未确认等失败都转成拒绝结果（ok=False）。
+    """
+    from tools.watchers import qq
+
+    if kind != "qq":
+        return _refusal(f"Only the 'qq' watcher can send; the '{kind}' channel has no sending.", kind=kind)
+    destination = str(target or "").strip()
+    if not destination:
+        try:
+            allowed = qq.group_whitelist(os.environ.get(qq.GROUPS_ENV))
+        except ValueError as exc:
+            return _refusal(str(exc), kind=kind)
+        if allowed is None or len(allowed) != 1:
+            return _refusal("send needs target (a QQ group number, or 'private:<qq>' for a direct message): "
+                            "the group whitelist does not hold exactly one group", kind=kind,
+                            allowed_groups=sorted(allowed) if allowed is not None else "any group")
+        destination = str(next(iter(allowed)))
+    try:
+        result = qq.send_message(destination, text, segments=segments)
+    except (ValueError, qq.SendError) as exc:
+        return _refusal(str(exc), kind=kind)
+    return _result(action="send", **result)
+
+
+def watcher(action: str = "status", kind: str = "", target: Any = None, text: Any = None,
+            segments: Any = None, **kwargs: Any) -> str:
+    """``watcher(action='start'|'stop'|'status'|'send', kind=...)``: one compact JSON object.
+
+    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status / _send；
     ValueError / OSError（非法 kind、状态目录不可读等）统一转成拒绝结果，不把异常抛给模型。
     """
     action = str(action or "status").strip().lower()
     kind = str(kind or "").strip().lower()
-    if action not in ("start", "stop", "status"):
-        return _refusal(f"Unknown action '{action}'. Use start, stop, or status.")
+    if action not in ("start", "stop", "status", "send"):
+        return _refusal(f"Unknown action '{action}'. Use start, stop, status, or send.")
     if not kind:
-        return _refusal("watcher needs kind (the channel to listen on, e.g. 'tohka').")
+        return _refusal("watcher needs kind (the channel, e.g. 'tohka' or 'qq').")
     try:
         if action == "start":
             return _start(kind, _config())
         if action == "stop":
             return _stop(kind)
+        if action == "send":
+            return _send(kind, target, text, segments)
         return _status(kind)
     except (ValueError, OSError) as exc:  # a bad kind or an unreadable state directory
         return _refusal(str(exc), kind=kind)
@@ -393,6 +445,8 @@ registry.register(
     name="watcher",
     toolset="delegation",
     schema=WATCHER_SCHEMA,
-    handler=lambda args, **kw: watcher(action=args.get("action"), kind=args.get("kind")),
+    handler=lambda args, **kw: watcher(action=args.get("action"), kind=args.get("kind"),
+                                       target=args.get("target"), text=args.get("text"),
+                                       segments=args.get("segments")),
     emoji="👁",
 )

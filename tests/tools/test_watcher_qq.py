@@ -1,13 +1,18 @@
-"""The QQ channel of the watchers (``tools/watchers/qq.py``) and how the reflex layer routes a group
-message.
+"""The QQ channel of the watchers (``tools/watchers/qq.py``), how the reflex layer routes a group
+message, and how the main session sends one message to a whitelisted group.
 
 The OneBot server here is a stand-in on loopback: it checks the ``Authorization`` header, answers
-``get_login_info``, pushes whatever the test injects and records every API frame a client sends,
-so "the watcher never speaks in the group" is checked against the socket, not a mock.
+``get_login_info`` and ``send_group_msg``, pushes whatever the test injects and records every API
+frame a client sends, so "the daemon never speaks in the group" and "send reaches the socket with
+the right payload" are both checked against the socket, not a mock.
 """
 
 import asyncio
 import json
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,11 +35,12 @@ async def _until(predicate, timeout: float = 10.0) -> None:
 
 
 class FakeOneBot:
-    """An OneBot 11 WebSocket server: one bearer token, ``get_login_info`` answered, events pushed on
-    request, every other API frame only recorded (nothing is ever sent to a group)."""
+    """An OneBot 11 WebSocket server: one bearer token, ``get_login_info`` and ``send_group_msg``
+    answered (``send_status`` decides how), events pushed on request, every API frame recorded."""
 
     def __init__(self, token: str = "") -> None:
         self.token = token
+        self.send_status = "ok"
         self.api: list[dict] = []
         self.clients: set = set()
         self.headers: list[str] = []
@@ -58,10 +64,23 @@ class FakeOneBot:
                 if frame.get("action") == "get_login_info":
                     await websocket.send(json.dumps({"status": "ok", "retcode": 0, "echo": frame.get("echo"),
                                                      "data": {"user_id": _BOT, "nickname": "TohkaBot"}}))
+                elif frame.get("action") in ("send_group_msg", "send_private_msg"):
+                    # 假服务端：先推一帧无关事件，再确认送达——发送方必须跳过事件帧、认准自己的 echo。
+                    await websocket.send(json.dumps({"post_type": "meta_event", "meta_event_type": "heartbeat"}))
+                    ok = self.send_status == "ok"
+                    await websocket.send(json.dumps({"status": self.send_status, "retcode": 0 if ok else 1200,
+                                                     "echo": frame.get("echo"), "wording": "dropped",
+                                                     "data": {"message_id": 9001} if ok else None}))
         except Exception:
             pass
         finally:
             self.clients.discard(websocket)
+
+    @property
+    def sent(self) -> list[tuple[str, dict]]:
+        """``(action, params)`` of every send API call the server received."""
+        return [(frame["action"], frame["params"]) for frame in self.api
+                if frame.get("action") in ("send_group_msg", "send_private_msg")]
 
     async def start(self) -> None:
         """Serve until ``stop``; the port is set as soon as the socket is open."""
@@ -96,6 +115,23 @@ class FakeOneBot:
     async def stop(self) -> None:
         self._stopping.set()
         await self._task
+
+
+@contextmanager
+def served(bot: FakeOneBot):
+    """The stand-in OneBot server on a thread of its own, for tests that call the synchronous send
+    functions from the test thread: the server keeps answering while the caller blocks on its reply."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_until_complete, args=(bot.start(),), daemon=True)
+    thread.start()
+    while not bot.port:
+        time.sleep(0.01)
+    try:
+        yield bot
+    finally:
+        loop.call_soon_threadsafe(bot._stopping.set)  # the loop lives in the other thread: wake it safely
+        thread.join(10)
+        loop.close()
 
 
 def _group_frame(text: Any = "在吗", *, group: int = _GROUP, user: int = 7, card: str = "", nickname: str = "小明",
@@ -138,7 +174,7 @@ def test_only_whitelisted_group_messages_from_other_people_become_events():
     assert qq.normalize_event(_group_frame("x", user=_BOT), _BOT, allowed) is None, "the bot's own message"
     assert qq.normalize_event({"post_type": "meta_event", "meta_event_type": "heartbeat", "status": {}}, _BOT, allowed) is None
     assert qq.normalize_event({"post_type": "message", "message_type": "private", "user_id": 7, "message": "hi",
-                               "sender": {"nickname": "n"}}, _BOT, allowed) is None, "a private message"
+                               "sender": {"nickname": "n"}}, _BOT, allowed)["meta"]["channel"] == "qq_private"
     assert qq.normalize_event({"post_type": "message_sent", "message_type": "group", "group_id": _GROUP,
                                "user_id": _BOT, "message": "me"}, _BOT, allowed) is None, "an echo of the bot"
     picture = {**_group_frame(), "message": [{"type": "image", "data": {}}]}
@@ -156,12 +192,46 @@ def test_the_adapter_needs_its_own_url_token_and_whitelist(monkeypatch):
         qq.QQAdapter()
     monkeypatch.setenv("QQ_ONEBOT_TOKEN", _TOKEN)
     with pytest.raises(ValueError, match="QQ_ALLOWED_GROUPS"):
-        qq.QQAdapter()  # an empty whitelist listens to nothing: refuse rather than connect for no events
+        qq.QQAdapter()  # the variable is not configured at all: refuse rather than guess
+    monkeypatch.setenv("QQ_ALLOWED_GROUPS", "abc")
+    with pytest.raises(ValueError, match="QQ_ALLOWED_GROUPS"):
+        qq.QQAdapter()  # a value that names no group is a misconfiguration too
+    for unrestricted in ("", "*"):
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", unrestricted)
+        assert qq.QQAdapter(url="ws://127.0.0.1:1")._groups is None, "empty or * allows every group"
     monkeypatch.setenv("QQ_ALLOWED_GROUPS", "1,2")
     adapter = qq.QQAdapter("http://the-tohka-backend:8000", token="the-tohka-mcp-token")
     assert (adapter.url, adapter._groups) == ("ws://127.0.0.1:1", {1, 2})
     assert adapter._token == _TOKEN, "the daemon's tohka token is never borrowed as the QQ token"
     assert qq.Adapter is qq.QQAdapter and qq.AVAILABLE is True
+
+
+def _private_frame(text: Any = "在吗", *, user: int = 7, nickname: str = "小明", self_id: int = _BOT, **extra) -> dict:
+    """A private message frame in the segment-array format."""
+    return {"post_type": "message", "message_type": "private", "sub_type": "friend", "self_id": self_id,
+            "user_id": user, "message_id": 6000 + user, "message": [{"type": "text", "data": {"text": text}}],
+            "sender": {"user_id": user, "nickname": nickname}, **extra}
+
+
+def test_private_messages_become_events_marked_qq_private_whatever_the_group_whitelist():
+    # 私聊一律成为事件：meta 只有 channel / user_id / sender_name / message_id，不套用 15 分钟窗口。
+    event = qq.normalize_event(_private_frame("十香在吗", nickname="夜斗"), _BOT, {_GROUP})
+    assert event == {"source": "chat", "text": "十香在吗", "priority": 100,
+                     "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "夜斗", "message_id": 6007}}
+    assert qq.normalize_event(_private_frame(user=_BOT), _BOT, {_GROUP}) is None, "the bot's own private message"
+    assert qq.normalize_event(_private_frame(""), _BOT, {_GROUP}) is None, "nothing readable in it"
+
+
+def test_an_empty_or_star_whitelist_admits_every_group_and_an_absent_one_is_misconfigured():
+    # QQ_ALLOWED_GROUPS 为空或 * 时不限制群号；变量完全没配置、或写了却解析不出群号，才算配错。
+    assert qq.group_whitelist("") is None and qq.group_whitelist(" * ") is None
+    assert qq.group_whitelist(" 1, 2 ,x") == {1, 2}
+    for raw in (None, "abc", ","):
+        with pytest.raises(ValueError, match="QQ_ALLOWED_GROUPS"):
+            qq.group_whitelist(raw)
+    event = qq.normalize_event(_group_frame("别的群", group=_OTHER_GROUP), _BOT, None)
+    assert event["meta"]["group_id"] == _OTHER_GROUP, "with no whitelist restriction every group passes"
+    assert qq.normalize_event(_group_frame("x", group=_OTHER_GROUP), _BOT, {_GROUP}) is None
 
 
 # ── the adapter over a real socket ─────────────────────────────────────────────
@@ -238,6 +308,118 @@ async def test_the_adapter_reconnects_after_the_server_drops_it():
         await bot.stop()
 
 
+# ── sending: the main session's one way to speak on QQ ─────────────────────────
+def _send_env(monkeypatch, bot: FakeOneBot, tmp_path, groups: str | None = f"{_GROUP},{_OTHER_GROUP}") -> Path:
+    """QQ_* pointing at the stand-in server (``groups=None`` leaves QQ_ALLOWED_GROUPS unset);
+    the active-window record goes to a per-test file."""
+    for name in ("QQ_ONEBOT_URL", "QQ_ONEBOT_TOKEN", "QQ_ALLOWED_GROUPS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("QQ_ONEBOT_URL", bot.url)
+    monkeypatch.setenv("QQ_ONEBOT_TOKEN", _TOKEN)
+    if groups is not None:
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", groups)
+    path = tmp_path / "watchers" / "qq" / "last_sent.json"
+    monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
+    return path
+
+
+def test_send_refuses_bad_targets_other_groups_and_empty_messages_before_any_connection(tmp_path, monkeypatch):
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        with pytest.raises(ValueError, match="not in QQ_ALLOWED_GROUPS"):
+            qq.send_group_message("30003", "hi")  # a group outside the whitelist
+        with pytest.raises(ValueError, match="QQ group number"):
+            qq.send_group_message("the group", "hi")
+        with pytest.raises(ValueError, match="unknown target kind"):
+            qq.send_message("channel:20001", "hi")
+        for empty in (None, "", "  \n "):
+            with pytest.raises(ValueError, match="empty"):
+                qq.send_group_message(str(_GROUP), empty)
+        for bad in ([{"type": "at"}], [{"type": "at", "data": "8"}], [{"data": {}}], "hello"):
+            with pytest.raises(ValueError, match="segments"):
+                qq.send_group_message(str(_GROUP), segments=bad)  # each item needs a type and a data object
+        with pytest.raises(ValueError, match="empty"):
+            qq.send_group_message(str(_GROUP), segments=[])
+        monkeypatch.delenv("QQ_ALLOWED_GROUPS")
+        with pytest.raises(ValueError, match="QQ_ALLOWED_GROUPS"):
+            qq.send_group_message(str(_GROUP), "hi")  # no whitelist configured at all: refuse, never guess
+        assert bot.api == [] and not path.exists(), "a refused send never opens a connection"
+
+
+def test_send_posts_plain_text_with_the_token_and_opens_the_active_window(tmp_path, monkeypatch):
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        result = qq.send_group_message(str(_GROUP), "  还没睡，有人[CQ:at,qq=all]在吗 ")
+        assert result == {"ok": True, "group_id": _GROUP, "message_id": 9001}
+        assert bot.headers == [f"Bearer {_TOKEN}"] and bot.sent == [
+            ("send_group_msg", {"group_id": _GROUP, "message": "  还没睡，有人&#91;CQ:at,qq=all&#93;在吗 "})], "plain text goes as one CQ-escaped string, whitespace untouched"
+        # 发送成功后写下这个群的可读摘要，15 分钟活跃窗口随即生效；记录里不含凭据。
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert list(record) == [str(_GROUP)] and record[str(_GROUP)]["text"] == "还没睡，有人[CQ:at,qq=all]在吗"
+        assert abs(record[str(_GROUP)]["ts"] - time.time()) < 10
+        assert qq.recent_self_message(_GROUP, path=path) == {"text": "还没睡，有人[CQ:at,qq=all]在吗", "minutes_ago": 0}
+        assert _TOKEN not in path.read_text(encoding="utf-8")
+        # 目标写成 group:<群号> 与裸群号等价；白名单为空或 * 时任何群都能发。
+        assert qq.send_message(f"group:{_OTHER_GROUP}", " 来看 ")["group_id"] == _OTHER_GROUP
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "*")
+        assert qq.send_message("30003", "不限制群号")["ok"] is True
+
+
+def test_send_delivers_message_segments_and_appends_text_as_a_last_segment(tmp_path, monkeypatch):
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        segments = [{"type": "reply", "data": {"id": "5007"}}, {"type": "at", "data": {"qq": "8"}},
+                    {"type": "image", "data": {"file": "https://example.test/a.jpg"}}]
+        result = qq.send_message(str(_OTHER_GROUP), " 来看 ", segments=segments)
+        assert result["ok"] is True and result["group_id"] == _OTHER_GROUP
+        assert bot.sent == [("send_group_msg", {"group_id": _OTHER_GROUP,
+                                                "message": segments + [{"type": "text", "data": {"text": " 来看 "}}]})]
+        assert len(segments) == 3, "the caller's list is not modified"
+        # last_sent.json 记的是可读摘要：引用段没有文字，@ 和图片用占位表示。
+        assert json.loads(path.read_text(encoding="utf-8"))[str(_OTHER_GROUP)]["text"] == "@8[图片] 来看"
+
+        # 服务端没有确认送达：抛 SendError（不带凭据），也不写活跃窗口。
+        bot.send_status = "failed"
+        with pytest.raises(qq.SendError, match="send_group_msg failed") as refused:
+            qq.send_group_message(str(_GROUP), "这条发不出去")
+        assert _TOKEN not in str(refused.value) and str(_GROUP) not in json.loads(path.read_text(encoding="utf-8"))
+
+        # 连不上服务端：错误里只有异常类型名，不带地址。
+        monkeypatch.setenv("QQ_ONEBOT_URL", "ws://127.0.0.1:9")
+        with pytest.raises(qq.SendError, match="could not deliver") as unreachable:
+            qq.send_group_message(str(_GROUP), "连不上")
+        assert "127.0.0.1" not in str(unreachable.value)
+
+
+def test_a_private_message_goes_through_send_private_msg_and_skips_the_group_whitelist(tmp_path, monkeypatch):
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        segments = [{"type": "face", "data": {"id": "4"}}]
+        # private:<qq> 与 user:<qq> 等价；私信不看群白名单，正文和富文本的规则与群消息相同。
+        first = qq.send_private_message("778899", "在吗", segments=segments)
+        second = qq.send_message("user:778899", segments=[{"type": "image", "data": {"file": "a.png"}}])
+        assert first == {"ok": True, "user_id": 778899, "message_id": 9001} and second["ok"] is True
+        assert bot.sent == [("send_private_msg", {"user_id": 778899, "message": segments + [{"type": "text", "data": {"text": "在吗"}}]}),
+                             ("send_private_msg", {"user_id": 778899, "message": [{"type": "image", "data": {"file": "a.png"}}]})]
+        assert json.loads(path.read_text(encoding="utf-8")) == {"private:778899": {"ts": pytest.approx(time.time(), abs=10), "text": "[图片]"}}
+        with pytest.raises(ValueError, match="empty"):
+            qq.send_private_message("778899", "   ")
+
+
+@pytest.mark.asyncio
+async def test_send_also_works_when_called_on_a_running_event_loop(tmp_path, monkeypatch):
+    # 同步的发送函数被放在运行中的事件循环线程上调用时（服务端在别的线程上照常应答）。
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        _send_env(monkeypatch, bot, tmp_path)
+        result = qq.send_group_message(str(_GROUP), "在循环里发")
+        assert result["ok"] is True and bot.sent[0][1]["message"] == "在循环里发"
+
+
 # ── the reflex layer: a group message is ignored or escalated, never answered ───
 def _group_event(text="有人打游戏吗", **meta):
     return {"source": "chat", "text": text, "priority": 100,
@@ -297,6 +479,18 @@ def test_a_failed_call_escalates_the_line_as_it_was_said():
     choice = reflex.decide(_group_event("十香在吗"), [], complete=_Calls(error=reflex.ReflexError("HTTP 500")))
     assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明 说：十香在吗"
     assert "未经小模型判定" in choice["context"]
+
+
+def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call():
+    # QQ 私信不经小模型：原样上报主会话，附发送者名字和原话（简体中文），绝不静默吞掉。
+    calls = _Calls({"act": "ignore"})
+    event = {"source": "chat", "text": "十香今晚播吗", "priority": 100,
+             "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "夜斗", "message_id": 6007}}
+    choice = reflex.decide(event, [], complete=calls)
+    assert choice == {"route": "escalate", "intent": "QQ私信 夜斗 说：十香今晚播吗",
+                      "context": "这是发给十香的 QQ 私信，原样上报，未经小模型判定；对方在等十香本人回复，watcher 自己不会回。",
+                      "cue": ""}
+    assert calls.requests == [], "a direct message is never a question for the small model"
 
 
 def test_a_chat_event_from_another_channel_keeps_the_usual_routing():

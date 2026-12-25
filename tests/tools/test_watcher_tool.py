@@ -1,4 +1,4 @@
-"""The ``watcher`` tool (``tools/watcher_tool.py``): start, stop and status of a resident listener.
+"""The ``watcher`` tool (``tools/watcher_tool.py``): start, stop, status and QQ send of a resident listener.
 
 The daemon here is a real child process (a stand-in loop that writes the same status file), so
 start, liveness and the SIGTERM stop run against the process table, not a mock of it.
@@ -213,6 +213,77 @@ def test_start_creates_a_state_directory_that_does_not_exist_yet(tmp_path, monke
         if process.poll() is None:
             process.kill()
         process.wait()
+
+
+# ── action="send": one message to a QQ group or a private chat ──────────────────
+_TOKEN_QQ = "qq-test-token-0000"
+
+
+def _send_env(monkeypatch, bot, tmp_path, groups="20001,20002"):
+    """QQ_* pointing at the stand-in OneBot server; the active-window record goes to a per-test file."""
+    from tools.watchers import qq
+
+    for name in ("QQ_ONEBOT_URL", "QQ_ONEBOT_TOKEN", "QQ_ALLOWED_GROUPS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("QQ_ONEBOT_URL", bot.url)
+    monkeypatch.setenv("QQ_ONEBOT_TOKEN", _TOKEN_QQ)
+    if groups is not None:
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", groups)
+    path = tmp_path / "last_sent.json"
+    monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
+    return path
+
+
+def test_send_posts_to_the_named_group_to_a_private_chat_or_to_the_only_whitelisted_group(tmp_path, monkeypatch):
+    """send 经真实的 WebSocket 假服务端验证：白名单有两个群时不写 target 就拒绝并列出可选群；写明 target 或
+    白名单只有一个群时才发群消息；private:<qq> / user:<qq> 走私信；白名单外的群、空正文、其它 kind 一律拒绝。"""
+    from tests.tools.test_watcher_qq import FakeOneBot, served
+
+    bot = FakeOneBot(token=_TOKEN_QQ)
+    with served(bot):
+        path = _send_env(monkeypatch, bot, tmp_path)
+        refused = _call("send", kind="qq", text="有人吗")
+        assert refused["ok"] is False and "needs target" in refused["error"] and refused["allowed_groups"] == [20001, 20002]
+        sent = _call("send", kind="qq", target="20001", text="有人吗")
+        assert sent == {"ok": True, "action": "send", "group_id": 20001, "message_id": 9001}
+        assert _TOKEN_QQ not in json.dumps(sent) and "message" not in sent, "compact: no credential, no echoed body"
+        # 白名单只有一个群时省略 target：自动发往那唯一的群；写成 group:<id> 与裸群号等价。
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "20002")
+        assert _call("send", kind="qq", text="只发这一个群")["group_id"] == 20002
+        assert _call("send", kind="qq", target="group:20002", text="群号带前缀")["ok"] is True
+        # 富文本：segments 原样作为消息段数组，text 追加为末尾一个 text 段。
+        segments = [{"type": "at", "data": {"qq": "8"}}, {"type": "reply", "data": {"id": "5007"}}]
+        assert _call("send", kind="qq", segments=segments)["ok"] is True
+        assert bot.sent[-1] == ("send_group_msg", {"group_id": 20002, "message": segments})
+        # 私信：private:<qq> 走 send_private_msg，不看群白名单。
+        direct = _call("send", kind="qq", target="private:778899", text="私信")
+        assert direct == {"ok": True, "action": "send", "user_id": 778899, "message_id": 9001}
+        assert bot.sent[-1] == ("send_private_msg", {"user_id": 778899, "message": "私信"})
+        # 白名单为空或 *：不拦截群号，但也不再替模型猜默认目标。
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "*")
+        assert _call("send", kind="qq", target="30003", text="不限制群号")["ok"] is True
+        no_default = _call("send", kind="qq", text="发到哪")
+        assert no_default["ok"] is False and no_default["allowed_groups"] == "any group"
+        # 白名单外的群、空正文、不支持发送的 kind：都是拒绝，不会多发出一条。
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "20001,20002")
+        outside = _call("send", kind="qq", target="30003", text="x")
+        assert outside["ok"] is False and "not in QQ_ALLOWED_GROUPS" in outside["error"]
+        assert "empty" in _call("send", kind="qq", target="20002", text="   ")["error"]
+        assert "Only the 'qq'" in _call("send", kind="tohka", text="x")["error"]
+        assert len(bot.sent) == 6
+        record = json.loads(path.read_text(encoding="utf-8"))
+        assert record["20002"]["text"] == "@8" and "private:778899" in record
+
+
+def test_the_schema_offers_send_and_the_handler_passes_its_arguments_through(monkeypatch):
+    props = registry.get_schema("watcher")["parameters"]["properties"]
+    assert props["action"]["enum"] == ["start", "stop", "status", "send"]
+    assert {"target", "text", "segments"} <= set(props) and "reserved" not in props["kind"]["description"]
+    assert props["segments"]["type"] == "array"
+    entry = registry.get_entry("watcher")
+    assert entry is not None
+    result = json.loads(entry.handler({"action": "send", "kind": "tohka", "text": "x"}))
+    assert result["ok"] is False and "Only the 'qq'" in result["error"]
 
 
 def test_the_tool_is_registered_and_reachable_through_the_delegation_toolset():

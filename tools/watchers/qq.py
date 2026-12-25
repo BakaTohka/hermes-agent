@@ -1,38 +1,47 @@
-"""The QQ channel: group messages over an OneBot 11 WebSocket (``QQ_ONEBOT_URL``).
+"""The QQ channel: group and private messages over an OneBot 11 WebSocket (``QQ_ONEBOT_URL``).
 
 One long-lived connection to the OneBot server (NapCat / Lagrange / go-cqhttp). The bearer
 token goes in the ``Authorization`` header and comes from ``QQ_ONEBOT_TOKEN``; the group
-whitelist comes from ``QQ_ALLOWED_GROUPS`` (comma separated). Nothing about this channel is
-ever passed on a command line.
+whitelist comes from ``QQ_ALLOWED_GROUPS`` (comma separated; empty or ``*`` allows every group).
+Nothing about this channel is ever passed on a command line.
 
-Only whitelisted group messages become events. Everything else a OneBot server pushes —
-heartbeats and other ``meta_event`` frames, private messages, the group's own noise, the
-bot's own messages — is dropped at the door. An event is ``{"source": "chat", "text", ...}``
-with ``meta.channel == "qq_group"`` plus ``group_id`` / ``user_id`` / ``sender_name`` /
-``message_id`` / ``mentions_bot``; ``reflex.decide`` reads that channel marker and lets a group
-message end only two ways: ignored (ordinary chatter between other members) or escalated to
-the main session with the speaker's name. When Tohka herself posted in the group within
-``SELF_ACTIVE_WINDOW_S`` (``scripts/qq_send.py`` notes it in ``last_sent.json``), the event also
-carries ``meta.recent_self_msg``, so a member's reply to her is escalated instead of dropped as chatter.
+Group messages inside the whitelist and every private message become events. Everything else
+an OneBot server pushes — heartbeats and other ``meta_event`` frames, groups outside the
+whitelist, the bot's own messages — is dropped at the door. An event is ``{"source": "chat",
+"text", ...}``: a group message carries ``meta.channel == "qq_group"`` plus ``group_id`` /
+``user_id`` / ``sender_name`` / ``message_id`` / ``mentions_bot``, a private one ``meta.channel
+== "qq_private"`` plus ``user_id`` / ``sender_name`` / ``message_id``. ``reflex.decide`` reads
+the channel marker: a group message ends only two ways, ignored (ordinary chatter between other
+members) or escalated with the speaker's name; a private message is always escalated as it was
+said. When Tohka herself posted in the group within ``SELF_ACTIVE_WINDOW_S`` (noted in
+``last_sent.json``), the event also carries ``meta.recent_self_msg``, so a member's reply to her
+is escalated instead of dropped as chatter.
 
-This adapter never speaks. It has no code that sends a group message: ``present`` is a silent
-no-op, so whatever the reflex layer answers, nothing reaches the QQ group from here. Whether
-and what Tohka says in the group is the main session's decision alone.
+Only the reflex layer is mute. The adapter's own ``present`` is a silent no-op, so whatever
+``reflex.decide`` answers, nothing reaches QQ from the daemon. The main session alone decides
+to speak, through ``send_message`` (the ``watcher`` tool's ``action="send"``): it opens a
+short-lived connection, checks the group whitelist first, posts one ``send_group_msg`` or
+``send_private_msg`` and records the line in ``last_sent.json`` to open the 15-minute window.
 
 【中文说明】
-职责：QQ 频道适配器，通过一条 OneBot 11 WebSocket 长连接（``QQ_ONEBOT_URL``）接收群消息。
+职责：QQ 频道适配器，通过一条 OneBot 11 WebSocket 长连接（``QQ_ONEBOT_URL``）接收群消息和私信，
+并提供主会话专用的 ``send_message`` / ``send_group_message`` 向群或私聊发一条消息。
 - 鉴权 token 取自 ``QQ_ONEBOT_TOKEN``，放在 Authorization 头里；群白名单取自 ``QQ_ALLOWED_GROUPS``
-  （逗号分隔）。命令行上不传任何凭据。
-- 只有白名单内群的消息会成为事件；其余帧（心跳等 meta_event、私聊、白名单外的群、机器人
+  （逗号分隔；为空或 ``*`` 时不限制群号，所有群都放行）。命令行上不传任何凭据。
+- 白名单内的群消息和所有私聊消息会成为事件；其余帧（心跳等 meta_event、白名单外的群、机器人
   自己发的消息）在入口处直接丢弃。
-- 事件格式：``{"source": "chat", "text": 纯文本, "priority", "meta": {...}}``，meta 里带
-  ``channel="qq_group"`` 以及 group_id / user_id / sender_name / message_id / mentions_bot。
-  ``reflex.decide`` 按 channel 识别群聊，只允许两种结果：忽略（群友之间的闲聊）或上报主会话
-  （附发送者名字）。
-- 十香 15 分钟内刚在这个群主动发过言时（``scripts/qq_send.py`` 记在 ``watchers/qq/last_sent.json``），
-  meta 里再带 ``recent_self_msg``（那句话和距今几分钟），反射层据此把群友的接话上报而不是忽略。
-- 本适配器绝不发言：没有任何向 QQ 群发送消息的代码，``present`` 是静默 no-op。反射层即使给出
-  应答，也不会经这里发进群；发不发、发什么，完全由主会话决定。
+- 事件格式：``{"source": "chat", "text": 纯文本, "priority", "meta": {...}}``。群消息的 meta 带
+  ``channel="qq_group"`` 以及 group_id / user_id / sender_name / message_id / mentions_bot；私信的 meta 带
+  ``channel="qq_private"`` 以及 user_id / sender_name / message_id。
+  ``reflex.decide`` 按 channel 识别：群聊只允许两种结果——忽略（群友之间的闲聊）或上报主会话（附
+  发送者名字）；私信一律原样上报主会话，绝不静默吞掉。
+- 十香 15 分钟内刚在这个群主动发过言时（``send_message`` 或 ``scripts/qq_send.py`` 记在
+  ``watchers/qq/last_sent.json``），meta 里再带 ``recent_self_msg``（那句话和距今几分钟），
+  反射层据此把群友的接话上报而不是忽略。
+- 反射层绝不发言：daemon 里的 ``present`` 是静默 no-op，无论反射层给出什么应答都不会发进 QQ。
+  发消息只有一条路——主会话调用 ``send_message``：目标写成群号 / ``group:<id>`` 走 send_group_msg，
+  ``private:<qq>`` / ``user:<qq>`` 走 send_private_msg。发群消息前先过白名单（白名单为空或 ``*``
+  时不拦截），再用一条短连接发送，成功后把这句话原子写入 ``last_sent.json``，开启 15 分钟活跃窗口。
 - 连接后先调用一次只读的 ``get_login_info``：既确认鉴权通过，也拿到机器人自己的账号号
   （用来过滤自己发的消息）。被拒绝时退避 60 秒再试，并向 daemon 送一条 error 事件，只送一次。
 """
@@ -44,22 +53,34 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 # 有适配器了：watcher(kind="qq") 可以启动。
 AVAILABLE = True
 
-# 事件 meta 里的频道标记 / 三个环境变量名。
+# 事件 meta 里的频道标记（群聊 / 私聊）/ 三个环境变量名。
 CHANNEL = "qq_group"
+PRIVATE_CHANNEL = "qq_private"
 URL_ENV = "QQ_ONEBOT_URL"
 TOKEN_ENV = "QQ_ONEBOT_TOKEN"
 GROUPS_ENV = "QQ_ALLOWED_GROUPS"
 
-# 十香最近主动发到各个群的那句话（scripts/qq_send.py 发送成功时写入，格式 {群号: {"ts", "text"}}）。
-# 发送后这么久之内，同一个群里的发言都按“可能是在回应十香”来判定。
+# QQ_ALLOWED_GROUPS 写成这些值时不限制群号：所有群都放行。
+ALL_GROUPS_VALUES = ("", "*")
+
+# 十香最近主动发到各个群 / 私聊的那句话（send_message / scripts/qq_send.py 发送成功时写入，
+# 格式 {群号 或 "private:<qq>": {"ts", "text"}}）。发送后这么久之内，同一个群里的发言都按
+# “可能是在回应十香”来判定（只有群消息用到这个窗口）。
 LAST_SENT_PATH = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "watchers" / "qq" / "last_sent.json"
 SELF_ACTIVE_WINDOW_S = 15 * 60
+LAST_SENT_TEXT_LIMIT = 120
+
+# 发消息用的短连接：请求帧的 echo / 等应答的超时 / 建连超时。
+SEND_ECHO = "watcher-send"
+SEND_TIMEOUT_S = 15.0
+SEND_OPEN_TIMEOUT_S = 10.0
 
 # 断线重连退避序列（秒）/ 鉴权被拒后的重试间隔 / 握手（get_login_info 应答）超时 / 事件文本上限。
 BACKOFF_S = (1, 2, 5, 10, 30)
@@ -155,6 +176,50 @@ def simple_text(message: Any, self_id: int = 0) -> tuple[str, bool]:
     return text[:TEXT_LIMIT], mentions
 
 
+def group_whitelist(raw: str | None) -> set[int] | None:
+    """``QQ_ALLOWED_GROUPS`` as the set of groups that may be listened to and written to, or None
+    when every group is allowed (the value is empty or ``*``).
+
+    中文：解析群白名单。值是空串或 ``*`` 时返回 None，表示不限制群号；否则返回群号集合。
+    环境变量完全没有配置（None）时报错——那不是“不限制”，而是没配置；写了值却解析不出
+    任何一个群号也同样报错。这样漏配时是明确失败，而不是悄悄放开所有群。
+    """
+    if raw is None:
+        raise ValueError(f"the qq watcher needs {GROUPS_ENV} in its environment: a comma-separated list of "
+                         "groups, or empty / '*' to allow every group")
+    if raw.strip() in ALL_GROUPS_VALUES:
+        return None
+    groups = parse_groups(raw)
+    if not groups:
+        raise ValueError(f"{GROUPS_ENV} lists no group number: give a comma-separated list, or empty / '*' "
+                         "to allow every group")
+    return groups
+
+
+def record_sent(path: Path, key: Any, text: str, now: float | None = None) -> None:
+    """把“十香刚在这个群发了这句话”记进 ``last_sent.json``（同目录临时文件 + 原子替换）。
+
+    中文：读出已有记录，只更新这一个群，再整文件原子写回，读它的 watcher 不会读到写了一半的内容。
+    正文折叠空白并截断到 120 字。任何读写失败只静默忽略：消息已经发出，记录失败不算发送失败
+    （最坏情况是这 15 分钟里群友的接话按平常规则判定）。
+    """
+    record = {"ts": time.time() if now is None else now, "text": " ".join(text.split())[:LAST_SENT_TEXT_LIMIT]}
+    try:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data[str(key)] = record
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def recent_self_message(group_id: int, now: float | None = None, path: Path | None = None) -> dict[str, Any] | None:
     """What Tohka herself just posted in this group, if it was within ``SELF_ACTIVE_WINDOW_S``:
     ``{"text", "minutes_ago"}``, else None.
@@ -179,25 +244,28 @@ def recent_self_message(group_id: int, now: float | None = None, path: Path | No
     return {"text": text[:120], "minutes_ago": max(0, int(elapsed // 60))}
 
 
-def normalize_event(frame: Any, self_id: int, allowed: set[int], *, now: float | None = None) -> dict[str, Any] | None:
+def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: float | None = None) -> dict[str, Any] | None:
     """One OneBot frame as an event for the daemon, or None when the channel must stay silent about
-    it: not a group message, a group outside the whitelist, the bot's own message, or nothing
-    readable in it.
+    it: not a group or private message, a group outside the whitelist (``None`` allows every
+    group), the bot's own message, or nothing readable in it.
 
     中文：把一帧 OneBot 数据转成 daemon 期望的事件字典；以下情况返回 None（静默忽略）：
-    不是群消息（含心跳等 meta_event、私聊）、群不在白名单、机器人自己发的消息、没有可读文本。
-    发送者昵称取群名片（card），没有则取昵称，再没有就用 QQ 号。
-    十香 15 分钟内在这个群主动发过言时，meta 里多一个 ``recent_self_msg``（那句话和距今几分钟），
-    reflex 据此把群友的接话上报而不是忽略；没有时 meta 保持原样。
+    不是群消息也不是私聊（含心跳等 meta_event）、群不在白名单（allowed 为 None 时不限制群号）、
+    机器人自己发的消息、没有可读文本。
+    - 群消息：meta 带 ``channel="qq_group"``、group_id、user_id、sender_name、message_id、mentions_bot。
+      发送者昵称取群名片（card），没有则取昵称，再没有就用 QQ 号。十香 15 分钟内在这个群主动发过言时，
+      meta 里多一个 ``recent_self_msg``（那句话和距今几分钟），reflex 据此把群友的接话上报而不是忽略。
+    - 私聊：meta 带 ``channel="qq_private"``、user_id、sender_name、message_id；私信一律上报主会话。
     """
-    if not isinstance(frame, dict) or frame.get("post_type") != "message" or frame.get("message_type") != "group":
+    if not isinstance(frame, dict) or frame.get("post_type") != "message" or frame.get("message_type") not in ("group", "private"):
         return None
+    is_group = frame.get("message_type") == "group"
     try:
-        group_id = int(frame.get("group_id"))
+        group_id = int(frame.get("group_id")) if is_group else 0
         user_id = int(frame.get("user_id") or 0)
     except (TypeError, ValueError):
         return None
-    if group_id not in allowed:
+    if is_group and allowed is not None and group_id not in allowed:
         return None
     bot_id = int(self_id or frame.get("self_id") or 0)
     if not bot_id or user_id == bot_id:
@@ -207,6 +275,11 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int], *, now: float |
         return None
     sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
     name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
+    if not is_group:
+        # 私信没有群号，也不套用 15 分钟窗口：每一条私信都会原样上报主会话。
+        return {"source": "chat", "text": text, "priority": 100,
+                "meta": {"channel": PRIVATE_CHANNEL, "user_id": user_id, "sender_name": name[:64],
+                         "message_id": frame.get("message_id")}}
     meta: dict[str, Any] = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
                             "message_id": frame.get("message_id"), "mentions_bot": mentions}
     recent_self = recent_self_message(group_id, now)
@@ -224,6 +297,176 @@ def _json_frame(raw: Any) -> dict[str, Any] | None:
     except ValueError:
         return None
     return frame if isinstance(frame, dict) else None
+
+
+# ── sending: the main session's one way to speak on QQ (a group, or a private chat) ──
+class SendError(Exception):
+    """The OneBot server was reached (or could not be) but the message was not confirmed sent.
+    Its text is built here and never carries the token or the URL.
+
+    中文：发送失败——连接出错、超时无应答，或应答 status 不是 ok。错误文本只在这里拼，
+    不带 token，也不带可能含地址的异常原文。
+    """
+
+
+def build_message(text: Any = None, segments: Any = None) -> str | list[dict[str, Any]]:
+    """The ``message`` field of ``send_group_msg`` / ``send_private_msg`` for a call: a CQ-escaped
+    string when only ``text`` is given, else the OneBot 11 segment array with ``text`` appended as a
+    last text segment. A blank ``text`` counts as not given; nothing at all is a ValueError.
+
+    中文：组装要发送的 message。只给 text 时发纯文本字符串，并把其中的 CQ 码保留字符转义，
+    这样群名或引用里带方括号的内容不会被当成 @ / 图片等指令执行；给了 segments 就按
+    OneBot 11 消息段数组原样发送（at / reply / image / face 等），text 追加为末尾一个 text 段。
+    空白 text 视同没给；两者都没有则拒绝，绝不发空消息。
+    """
+    body = str(text) if text is not None else ""
+    if not body.strip():
+        body = ""
+    if segments is None:
+        if not body:
+            raise ValueError("the message is empty: give text or segments")
+        # CQ 码转义（顺序固定：& 必须最先），方括号内容只会按字面显示。
+        return body.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
+    if not isinstance(segments, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("type"), str) or not item.get("type")
+            or not isinstance(item.get("data"), dict) for item in segments):
+        raise ValueError("segments must be a list of OneBot 11 segments: [{\"type\": ..., \"data\": {...}}]")
+    message: list[dict[str, Any]] = [{"type": item["type"], "data": item.get("data") or {}} for item in segments]
+    if body:
+        message.append({"type": "text", "data": {"text": body}})
+    if not message:
+        raise ValueError("the message is empty: give text or segments")
+    return message
+
+
+def resolve_target(target: Any) -> tuple[str, int]:
+    """Where a message goes: ``("group", id)`` for a bare number or ``group:<id>``, ``("private", id)``
+    for ``private:<qq>`` / ``user:<qq>``. Anything else is a ValueError.
+
+    中文：解析发送目标。纯数字或 ``group:<群号>`` 是群聊；``private:<QQ号>`` / ``user:<QQ号>`` 是私信。
+    写成别的样子一律拒绝（ValueError），不猜目标。
+    """
+    raw = str(target or "").strip().lower()
+    kind = "group"
+    if ":" in raw:
+        prefix, _, raw = raw.partition(":")
+        if prefix not in ("group", "private", "user"):
+            raise ValueError(f"unknown target kind '{prefix[:20]}': use a group number, 'group:<id>', "
+                             "'private:<qq>' or 'user:<qq>'")
+        kind = "private" if prefix in ("private", "user") else "group"
+        raw = raw.strip()
+    if not re.fullmatch(r"\d+", raw):
+        raise ValueError("the target must be a QQ group number or 'private:<qq>' / 'user:<qq>'")
+    return kind, int(raw)
+
+
+def run_blocking(coro: Any) -> Any:
+    """``asyncio.run`` that also works when the caller already sits on a running event loop.
+
+    中文：同步的发送函数要跑一个协程。平时没有事件循环，直接 asyncio.run；若同步工具恰好被
+    放在事件循环线程里调用，asyncio.run 会报错，这时交给独立线程去跑，当前线程等结果
+    （与仓库里 ``tools.context.run_async`` 的做法一致）。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+async def _send_frame(url: str, token: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
+    """One short-lived connection, one API call (``send_group_msg`` / ``send_private_msg``), then close.
+
+    中文：一次连接只发一帧并等带同一个 echo 的应答。服务端在这条短连接上顺带推来的事件帧
+    直接跳过（daemon 的长连接同样会收到它们，不会漏）。不走代理，15 秒无应答算失败。
+    任何异常都转成 SendError，只保留异常类型名——websockets 的异常文本里可能带着地址。
+    关闭连接时的异常被吞掉，发送本身的失败原因不会被它盖住。
+    """
+    try:
+        import websockets  # 延迟导入：只有真正要连接时才需要
+
+        ws = await websockets.connect(url, additional_headers={"Authorization": f"Bearer {token}"},
+                                      open_timeout=SEND_OPEN_TIMEOUT_S, close_timeout=3.0, proxy=None)
+    except SendError:
+        raise
+    except ImportError:
+        raise SendError("websockets is not installed") from None
+    except Exception as exc:
+        raise SendError(f"{type(exc).__name__}: could not deliver the message") from None
+    try:
+        await ws.send(json.dumps({"action": action, "params": params, "echo": SEND_ECHO}, ensure_ascii=False))
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=SEND_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                raise SendError(f"the OneBot server did not answer {action} in time") from None
+            frame = _json_frame(raw)
+            if frame is not None and frame.get("echo") == SEND_ECHO:
+                return frame
+    except (SendError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        raise SendError(f"{type(exc).__name__}: could not deliver the message") from None
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+def send_message(target: Any, text: Any = None, *, segments: Any = None, path: Path | None = None) -> dict[str, Any]:
+    """Post one message to a QQ group or a private chat and note it in ``last_sent.json``.
+
+    中文：主会话向 QQ 发一条消息（同步函数）。``target`` 见 ``resolve_target``；群消息返回
+    ``{"ok": True, "group_id", "message_id"}``，私信返回 ``{"ok": True, "user_id", "message_id"}``。
+    配置只取自环境变量 ``QQ_ONEBOT_URL`` / ``QQ_ONEBOT_TOKEN`` / ``QQ_ALLOWED_GROUPS``。
+    校验顺序固定，任何一项不过都在建立连接之前拒绝（ValueError）：目标写得不对 -> 群不在白名单
+    （白名单为空或 ``*`` 时不拦截；私信不看群白名单）-> 正文为空；缺少配置同样拒绝。
+    服务端未确认送达时抛 SendError，此时不写 last_sent.json。发送成功后把这条消息的可读摘要
+    原子写入 ``<path or LAST_SENT_PATH>``：群消息以群号为键（15 分钟活跃窗口据此生效），
+    私信以 ``private:<QQ号>`` 为键。
+    """
+    url = os.environ.get(URL_ENV, "").strip()
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if not url or not token:
+        raise ValueError(f"cannot send to QQ: {URL_ENV} and {TOKEN_ENV} must both be set")
+    kind, target_id = resolve_target(target)
+    if kind == "group":
+        allowed = group_whitelist(os.environ.get(GROUPS_ENV))
+        if allowed is not None and target_id not in allowed:
+            raise ValueError(f"group {target_id} is not in {GROUPS_ENV}: only whitelisted groups may be written")
+    message = build_message(text, segments)
+    action, key = ("send_group_msg", "group_id") if kind == "group" else ("send_private_msg", "user_id")
+    frame = run_blocking(_send_frame(url, token, action, {key: target_id, "message": message}))
+    if frame.get("status") != "ok":
+        # 只带状态码和服务端的 wording（截断），应答里不会有凭据。
+        raise SendError(f"{action} failed: status={frame.get('status')} retcode={frame.get('retcode')} "
+                        f"wording={str(frame.get('wording') or '')[:200]}")
+    data = frame.get("data") if isinstance(frame.get("data"), dict) else {}
+    # 记录的是这条消息的可读摘要（@ -> @<qq>，图片等 -> [图片]），与 watcher 读取的格式一致。
+    record_sent(LAST_SENT_PATH if path is None else path, str(target_id) if kind == "group" else f"private:{target_id}",
+                simple_text(message)[0])
+    return {"ok": True, key: target_id, "message_id": data.get("message_id")}
+
+
+def send_group_message(group_id: str, text: Any = None, *, segments: Any = None,
+                       path: Path | None = None) -> dict[str, Any]:
+    """Post one message to a whitelisted QQ group (``send_message`` with a group target).
+
+    中文：向白名单内的 QQ 群发一条消息——即目标为群的 ``send_message``，发送成功后开启该群的
+    15 分钟活跃窗口。
+    """
+    return send_message(f"group:{str(group_id).strip()}", text, segments=segments, path=path)
+
+
+def send_private_message(user_id: str, text: Any = None, *, segments: Any = None,
+                         path: Path | None = None) -> dict[str, Any]:
+    """Post one message to a QQ private chat (``send_message`` with a private target).
+
+    中文：向某个 QQ 号发一条私信——即目标为私聊的 ``send_message``。
+    """
+    return send_message(f"private:{str(user_id).strip()}", text, segments=segments, path=path)
 
 
 class _Refused(Exception):
@@ -262,13 +505,15 @@ class QQAdapter:
         del server_url, token  # another channel's URL and credential: never used here
         self.url = str(url if url is not None else os.environ.get(URL_ENV, "")).strip()
         self._token = str(access_token if access_token is not None else os.environ.get(TOKEN_ENV, "")).strip()
-        self._groups = parse_groups(os.environ.get(GROUPS_ENV, "")) if allowed_groups is None else parse_groups(allowed_groups)
         if not self.url:
             raise ValueError(f"the qq watcher needs {URL_ENV} in its environment")
         if not self._token:
             raise ValueError(f"the qq watcher needs {TOKEN_ENV} in its environment")
-        if not self._groups:
-            raise ValueError(f"the qq watcher needs at least one group in {GROUPS_ENV}: an empty whitelist listens to nothing")
+        # 白名单为空或 * 表示不限制群号（_groups 为 None）；只有显式传入空的群列表才算配错。
+        self._groups: set[int] | None = (group_whitelist(os.environ.get(GROUPS_ENV)) if allowed_groups is None
+                                         else parse_groups(allowed_groups))
+        if self._groups is not None and not self._groups:
+            raise ValueError(f"the qq watcher needs at least one group in {GROUPS_ENV}: an empty list listens to nothing")
         self._connect = connect
         self._sleep = sleep
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -408,8 +653,8 @@ class QQAdapter:
     async def present(self, reply: dict[str, Any], *, pet: bool = False) -> bool:
         """Never speaks: a silent no-op that answers False, whatever the reflex layer produced.
 
-        中文：QQ 群里反射层绝不发言。无论反射层给出什么应答，这里都不发送任何东西，恒返回 False；
-        是否在群里说话、说什么，只由主会话决定。
+        中文：QQ 群里反射层绝不发言。无论反射层给出什么应答，这里都不发送任何东西，恒返回 False。
+        群里发消息只有主会话通过 ``send_group_message``（watcher 工具的 action="send"）发起。
         """
         return False
 

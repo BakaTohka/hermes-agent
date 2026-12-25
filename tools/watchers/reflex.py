@@ -20,6 +20,7 @@ profile's ``delegation`` route, resolved through Hermes' own resolver and held i
 QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允许“忽略”或“上报”两种结果，反射层绝不在群里
 发言——群友之间的闲聊静默忽略，@ 十香、与十香 / Koishi 有关、或十香 15 分钟内刚在群里发过言（事件的
 ``meta.recent_self_msg``）之后群友的接话，上报主会话并附上发送者名字。判定指令和上报文案都用简体中文。
+QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都原样上报主会话（附发送者名字），绝不静默吞掉。
 
 【中文说明】
 职责：watcher 的反射层——每个事件至多一次无状态的小模型调用，也可能完全不调用。
@@ -385,6 +386,33 @@ def is_group_chat(event: dict[str, Any]) -> bool:
     return meta.get("channel") == QQ_CHANNEL
 
 
+# QQ 私聊的频道标记（tools/watchers/qq.py 把它写在事件的 meta.channel 里）。
+QQ_PRIVATE_CHANNEL = "qq_private"
+
+
+def is_private_chat(event: dict[str, Any]) -> bool:
+    """Whether the event is a QQ private message: ``meta.channel == "qq_private"``.
+
+    中文：事件是否来自 QQ 私信（看 meta.channel）。
+    """
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    return meta.get("channel") == QQ_PRIVATE_CHANNEL
+
+
+def _decide_private_chat(event: dict[str, Any]) -> dict[str, Any]:
+    """A QQ private message always escalates as it was said: no model call, never ignored.
+
+    中文：QQ 私信直接上报主会话，不调小模型，绝不静默吞掉。intent 写明是哪位好友的私信和原话
+    （daemon 另附 raw 原文），context 提醒主会话：对方在等十香本人回复，watcher 自己不会回。
+    """
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    sender = _clean(meta.get("sender_name"), 40) or "QQ好友"
+    text = _clean(event.get("text"), 200)
+    return {"route": "escalate", "intent": f"QQ私信 {sender} 说：{text}",
+            "context": "这是发给十香的 QQ 私信，原样上报，未经小模型判定；对方在等十香本人回复，watcher 自己不会回。",
+            "cue": ""}
+
+
 def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
                        call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
     """A QQ group message ends one of two ways: ``{"route": "ignore"}`` (chatter between other members;
@@ -471,6 +499,9 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     # QQ 群消息只走“忽略 / 上报”，在通用 chat 分支之前截住：通用分支允许反射层作答，而群里绝不由反射层发言。
     if is_group_chat(event):
         return _decide_group_chat(event, recent, call)
+    # QQ 私信不交给小模型判定：每一条都原样上报主会话，绝不当作寒暄在本地吞掉。
+    if is_private_chat(event):
+        return _decide_private_chat(event)
     # 其它来源（error、system 等）在频道上没有可应答的对象，一律上报。
     if source not in ("user", "chat"):
         return {"route": "escalate", "intent": f"{source or 'system'} 事件：{_clean(event.get('text'), 200)}",
