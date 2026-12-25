@@ -100,12 +100,12 @@ class WatcherDaemon:
         del self._recent[:-self._reflex.RECENT_LINES]
 
     async def handle(self, event: dict[str, Any]) -> str:
-        """Route one event. ``"reflex"``, ``"escalate"`` or ``"failed"``: never raises.
+        """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"`` or ``"failed"``: never raises.
 
         中文：处理单个事件并返回结果类型，绝不抛异常。要点：
         - decide 是同步的小模型调用，所以放到工作线程里执行，避免阻塞事件循环；
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
-          否则一律写入 spool 上报主会话；
+          route == "ignore" 时静默丢弃（如 QQ 群友之间的闲聊），其余一律写入 spool 上报主会话；
         - 来源为 error 的上报要撤下“思考中”姿势，因为频道上没有人会去应答一条错误；
         - 一条事件处理完后写一行脱敏日志。
         """
@@ -120,6 +120,10 @@ class WatcherDaemon:
                 await self.adapter.present(reply, pet=source == "pet")
                 self.counters["reflex"] += 1
                 outcome = "reflex"
+            elif choice.get("route") == "ignore":
+                # 反射层判定这条事件无需任何人处理（如 QQ 群友之间的闲聊）：不在频道应答，也不唤醒主会话。
+                self.counters["ignored"] += 1
+                outcome = "ignored"
             else:
                 # raw：用户说出口的原文，原样随上报送达。intent / context 是小模型的转述，可能走样或
                 # 漏掉细节，所以原话必须另附；pet / idle / error / system 这类没有“用户原话”的事件留空。

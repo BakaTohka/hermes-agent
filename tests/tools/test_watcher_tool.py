@@ -133,8 +133,9 @@ def test_a_daemon_that_died_on_its_own_is_not_reported_running(tmp_path, monkeyp
 
 
 def test_kind_and_action_are_checked(armed):
-    assert _call("start", kind="qq") == {"ok": False, "error": "The 'qq' watcher has no listener yet; only 'tohka' has one.",
-                                         "kind": "qq"}
+    # qq 现在有适配器（tools/watchers/qq.py）：不再被报告为“没有监听器”。
+    from tools.watchers import load_adapter
+    assert load_adapter("qq").kind == "qq"
     assert "Unknown watcher kind" in _call("start", kind="matrix")["error"]
     assert "Unknown action" in _call("explode")["error"]
     assert "needs kind" in _call("status", kind="")["error"]
@@ -146,9 +147,12 @@ def test_a_session_that_cannot_be_woken_refuses_before_starting_anything(monkeyp
     monkeypatch.setattr(runtime_session_store, "is_worker_process", lambda: True)
     result = _call("start")
     assert result["ok"] is False and "unavailable in this session" in result["error"]
-    with pytest.raises(NotImplementedError):
-        from tools.watchers import load_adapter
-        load_adapter("qq")
+    # qq 的地址、token 和群白名单只来自 QQ_* 环境变量：缺了就在构造时拒绝，且不会借用 daemon 传入的 tohka 参数。
+    for name in ("QQ_ONEBOT_URL", "QQ_ONEBOT_TOKEN", "QQ_ALLOWED_GROUPS"):
+        monkeypatch.delenv(name, raising=False)
+    from tools.watchers import load_adapter
+    with pytest.raises(ValueError):
+        load_adapter("qq")(server_url="http://127.0.0.1:8000", token="")
 
 
 def test_channel_token_comes_from_the_environment_or_the_mcp_header(monkeypatch):

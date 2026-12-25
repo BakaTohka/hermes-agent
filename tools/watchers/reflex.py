@@ -17,6 +17,9 @@ profile's ``delegation`` route, resolved through Hermes' own resolver and held i
 
 调用失败时，事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
 
+QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允许“忽略”或“上报”两种结果，反射层绝不在群里
+发言——群友之间的闲聊静默忽略，@ 十香或与十香 / Koishi 有关的上报主会话并附上发送者名字。
+
 【中文说明】
 职责：watcher 的反射层——每个事件至多一次无状态的小模型调用，也可能完全不调用。
 - ``decide`` 接收一个事件，返回两种结果之一：反射层应答（摸头、闲置提示、没有任何实际内容的
@@ -322,13 +325,77 @@ def is_state_change(text: Any) -> bool:
     return bool(STATE_MARK.search(str(text or "")))
 
 
+# QQ 群聊的频道标记（tools/watchers/qq.py 把它写在事件的 meta.channel 里）。
+QQ_CHANNEL = "qq_group"
+
+# QQ 群消息的判定指令：只允许“忽略”或“上报”两种应答，不提供任何由反射层作答的格式——
+# 提示词里不出现台词格式，小模型就没有可照抄的作答模板；即使它仍给出应答，_decide_group_chat 也只会当成上报。
+GROUP_INSTRUCTION = (
+    "This line was posted in a QQ group chat Tohka is a member of. Nobody here is Koishi unless the line says so: "
+    "the members are other people, and Tohka is reading the group quietly. Decide whether the line is worth the "
+    "main session's attention: it addresses Tohka or names her, replies to something she said, asks something the "
+    "group expects an answer to, mentions Koishi, or tells of something Koishi would want to know (a plan involving "
+    "him, someone asking about him, a message meant for him). Ordinary chatter between other members that has "
+    "nothing to do with Tohka or Koishi is not worth it: a greeting between them, a meme, a reaction, small talk. "
+    "You never write anything for the group yourself. Answer as {\"act\": \"ignore\"} for chatter, or as "
+    "{\"act\": \"escalate\", \"intent\": \"<one line, in Simplified Chinese (简体中文): what this member is saying "
+    "or asking, and why it concerns Tohka or Koishi>\", \"context\": \"<one or two lines, in Simplified Chinese "
+    "(简体中文): who is speaking and what the group is talking about around it>\", \"cue\": \"\"}. When in doubt, escalate."
+)
+
+
+def is_group_chat(event: dict[str, Any]) -> bool:
+    """Whether the event is a QQ group message: ``meta.channel == "qq_group"``.
+
+    中文：事件是否来自 QQ 群聊（看 meta.channel）。来源名本身不够用：群消息与本地语音一样是
+    ``chat`` 事件，只有频道标记能区分。
+    """
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    return meta.get("channel") == QQ_CHANNEL
+
+
+def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
+                       call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """A QQ group message ends one of two ways: ``{"route": "ignore"}`` (chatter between other members;
+    the daemon drops it silently) or an ``escalate`` report carrying the speaker's name. Never a
+    ``reflex`` answer: the channel shows nothing the reflex layer writes.
+
+    中文：QQ 群消息只有两种结局——“忽略”（群友之间的闲聊，daemon 静默丢弃）或“上报”（带发送者名字
+    交给主会话），绝不返回 reflex 应答。要点：
+    - 被 @ 的一定上报，且不调小模型；
+    - 小模型答“ignore”才忽略；答“escalate”则把发送者名字写进 intent 上报；
+    - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息。
+    """
+    meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+    sender = _clean(meta.get("sender_name"), 40) or "群友"
+    text = _clean(event.get("text"), 200)
+    if meta.get("mentions_bot"):
+        return {"route": "escalate", "intent": f"QQ群里 {sender} @了十香：{text}",
+                "context": "群里有人点名找十香，是否在群里回复由你决定；watcher 自己不会发言。", "cue": ""}
+    answer: Any = None
+    try:
+        answer = _request(f"The speaker's nickname in the group is {sender}.\n" + GROUP_INSTRUCTION, event, recent, call)
+    except ReflexError:
+        pass
+    if not isinstance(answer, dict):  # a failed call or an unreadable answer: the line goes up as it was said
+        answer = {}
+    if str(answer.get("act") or "") == "ignore":
+        return {"route": "ignore"}
+    if _clean(answer.get("intent"), 300):
+        return {"route": "escalate", "intent": f"QQ群 {sender}：{_clean(answer.get('intent'), 300)}",
+                "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120)}
+    return {"route": "escalate", "intent": f"QQ群 {sender} 说：{text}",
+            "context": "这条群消息未经小模型判定，原样上报。", "cue": ""}
+
+
 def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
            *, complete: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Route one event.
 
     Returns ``{"route": "reflex", "reply": {...}}`` (the channel answers it itself) or
     ``{"route": "escalate", "intent": ..., "context": ..., "cue": ...}`` (the main session
-    answers it). A line from the user stays here only when it carries no content; one that
+    answers it) or ``{"route": "ignore"}`` (nothing to do: a QQ group message that is only
+    chatter). A line from the user stays here only when it carries no content; one that
     reports a change of state escalates without a reflex call, and an event from the user is
     never answered on a failed call: it escalates.
 
@@ -362,6 +429,9 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
         except ReflexError:
             pass
         return {"route": "reflex", "reply": canned_reply(event)}
+    # QQ 群消息只走“忽略 / 上报”，在通用 chat 分支之前截住：通用分支允许反射层作答，而群里绝不由反射层发言。
+    if is_group_chat(event):
+        return _decide_group_chat(event, recent, call)
     # 其它来源（error、system 等）在频道上没有可应答的对象，一律上报。
     if source not in ("user", "chat"):
         return {"route": "escalate", "intent": f"{source or 'system'} 事件：{_clean(event.get('text'), 200)}",

@@ -23,7 +23,8 @@ from __future__ import annotations
 
 from typing import Any
 
-# kind -> adapter module. ``qq`` is reserved: its module raises until an adapter exists.
+# kind -> adapter module. ``qq`` listens to the whitelisted QQ groups over OneBot 11 and never speaks.
+# 中文：kind -> 适配器模块。qq 监听白名单内的 QQ 群（OneBot 11），且自己绝不发言。
 ADAPTER_MODULES = {"tohka": "tools.watchers.tohka", "qq": "tools.watchers.qq"}
 UNKNOWN_KIND = "Unknown watcher kind '{kind}'. Available: {kinds}."
 
