@@ -496,12 +496,18 @@ def test_a_group_message_worth_attention_escalates_with_the_speaker_and_the_raw_
     assert choice["context"] == "群里在聊直播"
 
 
-def test_a_mention_of_the_bot_escalates_without_a_model_call():
-    calls = _Calls()
+def test_a_mention_of_the_bot_goes_to_the_model_with_the_mentions_bot_flag():
+    # @ 十香 不再硬规则直报：mentions_bot 作为上下文传给小模型，由它决定上报还是忽略。
+    calls = _Calls({"act": "escalate", "intent": "有人在群里 @ 十香问在不在", "context": "", "cue": ""})
     choice = reflex.decide(_group_event("@我 在吗", mentions_bot=True), [], complete=calls)
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001] @了十香：@我 在吗"
-    assert choice["context"] == "", "点名找十香不需要额外的套话：原话在 raw 里"
-    assert calls.requests == [], "being addressed is never a question for the small model"
+    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：有人在群里 @ 十香问在不在",
+                      "context": "", "cue": ""}
+    sent = calls.requests[0][-1]["content"]
+    assert '"mentions_bot": true' in sent and "@我 在吗" in sent, "模型能看到这条消息 @ 了十香"
+    # 明显无关的测试消息：即使 @ 了十香，小模型答 ignore 也忽略。
+    calls = _Calls({"act": "ignore"})
+    assert reflex.decide(_group_event("@十香 （测试：偏离了话题）", mentions_bot=True), [], complete=calls) == {"route": "ignore"}
+    assert len(calls.requests) == 1, "a mention is judged by the small model, not hard-coded"
 
 
 @pytest.mark.parametrize("answer", [{"ja": "なんだ？", "zh": "怎么了？"}, {"act": "reflex", "ja": "x"}, {}, {"act": "escalate"}])
@@ -536,19 +542,28 @@ def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call(monk
     assert anonymous["intent"] == "QQ私信 QQ好友"
 
 
-def test_a_group_message_from_koishi_himself_escalates_without_a_model_call(monkeypatch):
-    # Koishi 本人（QQ 3296434703）在群里说的每句话都上报，不交给小模型——他就是被误判成普通群友才被忽略的。
+def test_a_group_message_from_koishi_himself_goes_to_the_model_marked_as_koishi(monkeypatch):
+    # Koishi 本人（QQ 3296434703）在群里的发言也交给小模型，但标注成 Koishi(C1all0,3296434703)：
+    # 他在叫十香或聊相关话题时上报；话题已偏离成与十香无关的闲聊时忽略。
     monkeypatch.delenv("QQ_OWNER_ID", raising=False)
-    calls = _Calls({"act": "ignore"})
-    choice = reflex.decide(_group_event("在干嘛", user_id=3296434703, sender_name="C1all0", is_owner=True),
+    calls = _Calls({"act": "escalate", "intent": "Koishi 在叫十香", "context": "群里在聊直播", "cue": ""})
+    choice = reflex.decide(_group_event("十香在吗", user_id=3296434703, sender_name="C1all0", is_owner=True),
                            [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ群 Koishi(C1all0,3296434703) [group:20001]（Koishi 本人）说：在干嘛",
-                      "context": "", "cue": ""}
-    assert calls.requests == [], "Koishi's own line is never left to the small model"
-    # 事件没有 is_owner 标记时（旧事件 / 直接构造的事件）也能凭 QQ 号认出他。
+    assert choice == {"route": "escalate", "intent": "QQ群 Koishi(C1all0,3296434703) [group:20001]：Koishi 在叫十香",
+                      "context": "群里在聊直播", "cue": ""}
+    sent = calls.requests[0][-1]["content"]
+    assert "Koishi(C1all0,3296434703)" in sent and "十香在吗" in sent, "模型能看到发言者就是 Koishi 本人"
+    # 话题明显偏离、与十香无关的 Koishi 发言：小模型答 ignore 就忽略，不再硬规则直报。
+    calls = _Calls({"act": "ignore"})
+    off_topic = _group_event("（测试：偏离了话题）", user_id=3296434703, sender_name="C1all0", is_owner=True)
+    assert reflex.decide(off_topic, [], complete=calls) == {"route": "ignore"}
+    assert len(calls.requests) == 1, "Koishi's own line is judged by the small model, not hard-coded"
+    # 事件没有 is_owner 标记时（旧事件 / 直接构造的事件）也能凭 QQ 号认出他，同样标成 Koishi(...)。
     plain = _group_event("在吗", user_id=3296434703, sender_name="C1all0")
     plain["meta"].pop("is_owner", None)
-    assert reflex.decide(plain, [], complete=_Calls())["route"] == "escalate"
+    calls = _Calls({"act": "escalate", "intent": "Koishi 在说话", "context": "", "cue": ""})
+    assert reflex.decide(plain, [], complete=calls)["route"] == "escalate"
+    assert "Koishi(C1all0,3296434703)" in calls.requests[0][-1]["content"]
     # 只有 QQ 号、或只有昵称时，标注仍然写成 Koishi(...)，不留空括号。
     only_id = reflex.qq_speaker({"user_id": 3296434703})
     only_name = reflex.qq_speaker({"user_id": 3296434703, "sender_name": "Koishi"})
@@ -588,18 +603,26 @@ def test_a_group_message_carries_tohkas_own_recent_line_inside_the_fifteen_minut
         assert event is not None and "recent_self_msg" not in event["meta"], "a broken record never costs a group message"
 
 
-def test_a_reply_to_tohkas_own_recent_line_is_escalated_without_asking_the_model():
-    # 十香刚发完言的活跃窗口里，群友的接话直接上报：不调小模型，context 点明它多半是在回应她。
-    calls = _Calls({"act": "ignore"})
+def test_a_reply_to_tohkas_own_recent_line_goes_to_the_model_with_her_line_in_the_prompt():
+    # 十香刚发完言的活跃窗口里，群友的接话也交给小模型；指令里带上十香刚说过的那句话，由它判断是不是在接话。
+    calls = _Calls({"act": "escalate", "intent": "在接十香的话", "context": "十香刚才在群里问还没睡的人在吗", "cue": ""})
     event = _group_event("还没睡，在的", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
     choice = reflex.decide(event, [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001] 说：还没睡，在的",
-                      "context": "十香刚才在群里说：「还没睡，有人在吗」，这句多半是在回应她。", "cue": ""}
-    assert calls.requests == [], "a reply to Tohka's own line is never left to the small model"
-    # 标记里没有十香那句话（记录损坏 / 为空）时，退回平时的规则。
+    assert choice == {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：在接十香的话",
+                      "context": "十香刚才在群里问还没睡的人在吗", "cue": ""}
+    sent = calls.requests[0][-1]["content"]
+    assert "还没睡，有人在吗" in sent and "3 分钟前" in sent, "提示词带上十香刚才那句话和距今时间"
+    assert "接她的话" in sent, "指令写明在接十香的话就上报"
+    # 活跃窗口内话题已经明显偏离成与十香无关的闲聊：小模型答 ignore 就忽略，不再硬规则直报。
+    calls = _Calls({"act": "ignore"})
+    off_topic = _group_event("（测试：偏离了话题）", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
+    assert reflex.decide(off_topic, [], complete=calls) == {"route": "ignore"}
+    assert len(calls.requests) == 1, "a reply inside the active window is judged by the small model"
+    # 标记里没有十香那句话（记录损坏 / 为空）时，指令里不写这条提示，退回平时的规则。
     empty = _group_event("x", recent_self_msg={"text": "", "minutes_ago": 1})
     calls = _Calls({"act": "ignore"})
     assert reflex.decide(empty, [], complete=calls) == {"route": "ignore"}
+    assert "在群里说过：「" not in calls.requests[0][-1]["content"]
 
 
 def test_without_a_recent_line_the_usual_decision_stands():

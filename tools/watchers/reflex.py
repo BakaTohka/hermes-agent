@@ -20,8 +20,10 @@ resolver and held in memory only.
 调用失败时，事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
 
 QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允许“忽略”或“上报”两种结果，反射层绝不在群里
-发言——群友之间的闲聊静默忽略，@ 十香、Koishi 本人发言、十香 15 分钟内刚在群里发过言之后群友的接话，都直接
-上报主会话，不交给小模型（宁可多报，也不让该到十香面前的一句话被当成闲聊吞掉）。判定指令和上报文案都用简体中文。
+发言。所有群消息（包括 @ 十香、Koishi 本人的发言和十香 15 分钟内刚在群里说过话之后群友的接话）都交给小模型，
+结合会话历史、``meta.recent_self_msg``、``mentions_bot`` 标记和 ``Koishi(昵称,QQ号)`` 身份判断：@ 十香、在接十香
+的话、在找 Koishi、Koishi 在叫十香或聊相关话题就上报，话题已经明显偏离成与十香无关的闲聊就忽略。
+调用失败或答非所问时一律按原文上报，宁可多报也不吞消息。判定指令和上报文案都用简体中文。
 QQ 上报的 intent 只写“谁、在哪个会话”：群消息带发送者 ``昵称(QQ号)``（Koishi 本人写成 ``Koishi(昵称,QQ号)``）和
 ``[group:<群号>]``，私信带发送者和 ``(private:<QQ号>)``；原话由 daemon 另附在 ``raw`` 里，context 不再写套话。
 QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都上报主会话，绝不静默吞掉。
@@ -38,8 +40,9 @@ QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都上
   不累积历史，所以调用成本不随 daemon 运行时长增长。
 - QQ 上报的 intent 只写发送者和会话标识（群：昵称(QQ号) [group:群号]，Koishi 本人写成 Koishi(昵称,QQ号)；
   私信：昵称 (private:QQ号)），原话在 raw 里，context 留空或不写套话。
-- Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）在群里发言、以及十香刚发完言的活跃窗口里群友的接话，
-  都不调小模型，直接上报——这两类消息绝不会被当成闲聊忽略。
+- QQ 群里没有任何跳过小模型的硬规则；@ 十香、Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的发言和十香
+  刚发完言的活跃窗口里群友的接话都交给小模型判断——它带着 mentions_bot、recent_self_msg、会话历史和
+  Koishi(昵称,QQ号) 标注，能分清“被点名 / 在接十香的话 / 在找 Koishi”与“话题已偏离成与十香无关的闲聊”。
 - 端点取 profile 的 delegation 路由（默认 ``group/auto``），经 Hermes 自己的解析器得到，
   只保存在内存中，并按 ENDPOINT_TTL_S 重新解析，使配置修改能作用到运行中的 daemon。
 - 调用失败时事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
@@ -277,6 +280,9 @@ def _event_line(event: dict[str, Any]) -> str:
     if meta.get("channel") in (QQ_CHANNEL, QQ_PRIVATE_CHANNEL):
         line["channel"] = meta.get("channel")
         line["speaker"] = qq_speaker(meta, "群友" if meta.get("channel") == QQ_CHANNEL else "QQ好友")
+    if meta.get("channel") == QQ_CHANNEL:
+        # 群里 @ 十香 不再硬规则直报：只把标记带给小模型，由它结合上下文决定上报还是忽略。
+        line["mentions_bot"] = bool(meta.get("mentions_bot"))
     return json.dumps(line, ensure_ascii=False)
 
 
@@ -356,16 +362,22 @@ QQ_CHANNEL = "qq_group"
 # QQ 群消息的判定指令，用简体中文写（群里的话和小模型上报用的都是中文）。只允许“忽略”或“上报”两种应答，
 # 不提供任何由反射层作答的格式——提示词里不出现台词格式，小模型就没有可照抄的作答模板；即使它仍给出应答，
 # _decide_group_chat 也只会当成上报。
-# 群里有两个不必问小模型的人：Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）和十香自己。前者的每句话都上报，
-# 后者只在历史里出现；提示词写明这一点，免得小模型把 Koishi 当成普通群友，或把十香的话当成别人的。
+# 群里没有任何跳过小模型的硬规则：@ 十香 只作为事件里的 ``mentions_bot`` 标记传给小模型，由它结合上下文决定；
+# Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的发言和十香刚说完话后的接话同样要过小模型：提示词写明 Koishi
+# 的标注方式，并在 ``group_instruction`` 里附上十香刚说过的那句话（``meta.recent_self_msg``），让小模型判断
+# 是接话还是已经偏离话题。
 GROUP_RULES = (
     "这条消息来自十香所在的一个 QQ 群。群里有其他群友，也有 Koishi 本人（QQ 号 3296434703，群昵称 C1all0）："
     "发言者标注为 Koishi(...) 的就是 Koishi 本人，其余标注都是其他群友。十香正安静地看着群聊。"
-    "请判断这条消息值不值得告诉主会话。\n"
-    "应当上报（escalate）：有人 @ 十香或提到她；有人提到 Koishi；有人问了一句期待得到回答的话；"
-    "说了 Koishi 会想知道的事（涉及他的安排、有人问起他、有话想带给他）；有人在找 Koishi（群昵称 C1all0）、"
-    "正在跟他说话或问他事情——即使没提到十香也上报，好让十香帮忙搭话；或者话题有意思、适合十香插一句话。\n"
-    "可以忽略（ignore）：群友之间与十香、Koishi 都无关的闲聊——互相打招呼、梗图、刷屏、只回表情、随口闲谈。\n"
+    "事件里的 mentions_bot 为 true 表示这条消息 @ 了十香。请结合群里前后的对话判断这条消息值不值得告诉主会话。\n"
+    "应当上报（escalate）：有人 @ 十香或提到她（mentions_bot 为 true 时通常如此，除非明显是无关的测试或刷屏）；"
+    "Koishi 本人在叫十香、跟她说话或聊与她相关的话题；"
+    "十香刚才在群里说过话时（见下方提示），这条消息是在接她的话、回应她或与那句话有关；"
+    "有人提到 Koishi；有人问了一句期待得到回答的话；说了 Koishi 会想知道的事（涉及他的安排、有人问起他、"
+    "有话想带给他）；有人在找 Koishi（群昵称 C1all0）、正在跟他说话或问他事情——即使没提到十香也上报，"
+    "好让十香帮忙搭话；或者话题有意思、适合十香插一句话。\n"
+    "可以忽略（ignore）：与十香、Koishi 都无关的闲聊——互相打招呼、梗图、刷屏、只回表情、随口闲谈；"
+    "话题已经明显偏离、变成与十香无关的闲聊时也忽略（即使十香刚才发过言、或者发言的是 Koishi 本人）。\n"
 )
 GROUP_ANSWER_FORMAT = (
     "你绝不替十香在群里发言。忽略时回答 {\"act\": \"ignore\"}；上报时回答 "
@@ -378,12 +390,23 @@ GROUP_ANSWER_FORMAT = (
 def group_instruction(meta: dict[str, Any]) -> str:
     """The decision instruction for a group message that does need the small model.
 
-    中文：组装 QQ 群消息的判定指令（规则 + 应答格式）。Koishi 本人的发言和十香刚发完言的活跃窗口里的
-    接话都在 ``_decide_group_chat`` 里直接上报，根本不会走到这里，所以这里不再需要“接话一律上报”的追加规则；
-    ``meta`` 参数保留，是为了让调用方不必先判断事件属于哪一种。
+    中文：组装 QQ 群消息的判定指令（规则 + 应答格式）。群里没有跳过小模型的硬规则（@ 十香 只通过事件里的
+    ``mentions_bot`` 标记传递），Koishi 本人的发言和十香刚发完言的活跃窗口里的接话也都要过小模型，所以这里把
+    ``meta.recent_self_msg``（十香 15 分钟内刚在群里说过的话）写进指令，让它判断这句话是在接十香的话，
+    还是已经偏离成与十香无关的闲聊。
     """
-    del meta
-    return GROUP_RULES + GROUP_ANSWER_FORMAT
+    recent_self = meta.get("recent_self_msg")
+    self_text = _clean(recent_self.get("text"), 120) if isinstance(recent_self, dict) else ""
+    if not self_text:
+        return GROUP_RULES + GROUP_ANSWER_FORMAT
+    minutes = recent_self.get("minutes_ago") if isinstance(recent_self, dict) else None
+    when = f"{minutes} 分钟前" if isinstance(minutes, int) and minutes >= 0 else "刚才"
+    hint = (
+        f"十香{when}在群里说过：「{self_text}」。"
+        "如果这条消息是在接她的话、回应她或与那句话有关，就上报（escalate）；"
+        "如果话题已经明显偏离、与十香无关，就忽略（ignore）。\n"
+    )
+    return GROUP_RULES + hint + GROUP_ANSWER_FORMAT
 
 
 def is_group_chat(event: dict[str, Any]) -> bool:
@@ -474,15 +497,15 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     the daemon drops it silently) or an ``escalate`` report naming the speaker and the group. Never a
     ``reflex`` answer: the channel shows nothing the reflex layer writes.
 
-    中文：QQ 群消息只有两种结局——“忽略”（群友之间的闲聊，daemon 静默丢弃）或“上报”（带发送者和群号
+    中文：QQ 群消息只有两种结局——“忽略”（与十香无关的闲聊，daemon 静默丢弃）或“上报”（带发送者和群号
     交给主会话），绝不返回 reflex 应答。上报的 intent 一律以 ``QQ群 <发送者> [group:<群号>]`` 开头，
     原话在 ``raw`` 里，context 只在有用时才写。要点：
-    - Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的每句话都上报，不调小模型——以前他被当成普通群友，
-      一句普通的话就被判成闲聊忽略；
-    - 被 @ 的一定上报，也不调小模型；
-    - 十香 15 分钟内刚在群里发过言（``meta.recent_self_msg``）时，群友的接话同样直接上报，不交给小模型：
-      这段时间里的话默认是在回应她，宁可多报也不能让接话被当成闲聊吞掉；
-    - 以上都不成立才问小模型，它答“ignore”才忽略；
+    - 没有任何跳过小模型的硬规则：@ 十香 只作为事件里的 ``mentions_bot`` 标记传给小模型，其余消息（包括
+      Koishi 本人 ``QQ_OWNER_ID`` 的发言、十香 15 分钟内刚发过言时群友的接话）同样交给小模型，
+      它结合会话历史、``meta.recent_self_msg``、``mentions_bot`` 和 ``Koishi(昵称,QQ号)`` 身份判断：
+      被点名、接十香的话、在找 Koishi、Koishi 在叫十香或聊相关话题就上报，话题已经明显偏离成与十香无关的
+      闲聊就忽略；
+    - 小模型答“ignore”才忽略；
     - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息。
     """
     raw_meta = event.get("meta")
@@ -491,16 +514,6 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     where = f" [group:{_clean(meta.get('group_id'), 20)}]" if _clean(meta.get("group_id"), 20) else ""
     prefix = f"QQ群 {speaker}{where}"
     text = _clean(event.get("text"), 200)
-    if is_owner(meta):
-        return {"route": "escalate", "intent": f"{prefix}（Koishi 本人）说：{text}", "context": "", "cue": ""}
-    if meta.get("mentions_bot"):
-        return {"route": "escalate", "intent": f"{prefix} @了十香：{text}", "context": "", "cue": ""}
-    recent_self = meta.get("recent_self_msg")
-    self_text = _clean(recent_self.get("text"), 120) if isinstance(recent_self, dict) else ""
-    if self_text:
-        # 十香刚发完言：这句话按“在回应她”上报，不让小模型有机会把它判成闲聊。
-        context = f"十香刚才在群里说：「{self_text}」，这句多半是在回应她。"
-        return {"route": "escalate", "intent": f"{prefix} 说：{text}", "context": context, "cue": ""}
     answer: Any = None
     try:
         answer = _request(f"发言的群友昵称：{speaker}。\n" + group_instruction(meta), event, recent, call)
