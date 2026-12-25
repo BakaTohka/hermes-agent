@@ -11,6 +11,17 @@ The gateway drains ``events.jsonl`` onto ``completion_queue`` (``drain_watcher_e
 its read offset in memory, so each line is delivered once. After a gateway restart the file is read
 again, but only lines younger than ``BOOT_REPLAY_WINDOW_S`` are delivered: a restart loses at most
 that window and never replays a whole day of old events.
+
+【中文说明】
+职责：watcher daemon 与 gateway 之间仅靠文件交换事件的“缓冲区”，不使用其它 IPC。
+目录 ``<hermes home>/watchers/<kind>/`` 下有四个文件：
+    route.json     唤醒谁——启动时由 watcher_tool 写入，只含会话标识，不含密钥
+    status.json    daemon 的 pid、状态与心跳（原地覆盖）
+    events.jsonl   需要主会话处理的事件，daemon 逐行追加，gateway 读取
+    daemon.log     daemon 的 stderr（只记错误，不含凭据）
+gateway 用 ``drain_watcher_events`` 把 events.jsonl 读入 completion_queue，读取偏移量保存在内存里，
+因此每行只投递一次。gateway 重启后会重读文件，但只投递时间落在 ``BOOT_REPLAY_WINDOW_S`` 窗口内的行：
+最多丢失该窗口内之前的事件，不会重放一整天的旧事件。
 """
 
 from __future__ import annotations
@@ -23,6 +34,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+# hermes home 下的状态目录名 / 重启后允许补投的时间窗口（秒）/ events.jsonl 超过该大小即轮转。
 WATCHER_HOME = "watchers"
 BOOT_REPLAY_WINDOW_S = 600.0
 MAX_EVENTS_BYTES = 1_000_000
@@ -31,17 +43,22 @@ LIMITS = {"intent": 300, "context": 300, "cue": 120}
 
 
 def _kind_dir_name(kind: str) -> str:
-    """A kind names its own directory under the hermes home: letters, digits and ``_`` only."""
+    """A kind names its own directory under the hermes home: letters, digits and ``_`` only.
+
+    中文：kind 会直接成为 hermes home 下的目录名，所以只允许小写字母、数字和下划线，防止路径穿越。
+    """
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", kind or ""):
         raise ValueError(f"Bad watcher kind {kind!r}")
     return kind
 
 
 def state_dir(home: Any, kind: str) -> Path:
+    """返回某个 kind 的状态目录 <home>/watchers/<kind>。"""
     return Path(home) / WATCHER_HOME / _kind_dir_name(kind)
 
 
 def all_kind_dirs(home: Any) -> list[Path]:
+    """所有已存在的 kind 状态目录（按名称排序）；根目录不存在或不可读时返回空列表。"""
     root = Path(home) / WATCHER_HOME
     try:
         return sorted(p for p in root.iterdir() if p.is_dir())
@@ -50,6 +67,7 @@ def all_kind_dirs(home: Any) -> list[Path]:
 
 
 def read_json(path: Path) -> dict[str, Any]:
+    """读取一个 JSON 对象文件；文件不存在、内容损坏或不是对象时返回空 dict。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             value = json.load(f)
@@ -59,7 +77,11 @@ def read_json(path: Path) -> dict[str, Any]:
 
 
 def write_json(path: Path, value: dict[str, Any]) -> None:
-    """Replace *path* atomically; a reader never sees a half-written status."""
+    """Replace *path* atomically; a reader never sees a half-written status.
+
+    中文：先写同目录下的临时文件，再用 os.replace 原子覆盖，读方不会读到写了一半的内容；
+    临时文件名带 pid，避免多个写者互相覆盖。失败时清理临时文件并重新抛出。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
@@ -76,7 +98,11 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
 
 def _proc_stat(pid: int) -> tuple[float, bool] | None:
     """``(start time, is a zombie)`` of *pid* as Linux ``/proc`` reports it, or None where that
-    cannot be read."""
+    cannot be read.
+
+    中文：从 Linux 的 /proc/<pid>/stat 读取（进程启动时间，是否为僵尸进程）。
+    进程名可能含空格和括号，所以从最后一个右括号之后再切分字段。
+    """
     try:
         with open(f"/proc/{int(pid)}/stat", "r", encoding="utf-8", errors="replace") as f:
             fields = f.read().rpartition(")")[2].split()
@@ -87,7 +113,11 @@ def _proc_stat(pid: int) -> tuple[float, bool] | None:
 
 def process_start(pid: int) -> float | None:
     """When *pid* started, as a number that differs for a later process reusing the same pid
-    (Linux ``/proc`` start time); None where that cannot be read."""
+    (Linux ``/proc`` start time); None where that cannot be read.
+
+    中文：进程的启动时间。pid 被新进程复用时该值会不同，用来确认状态文件里的 pid
+    现在是否还是原来那个进程。
+    """
     stat = _proc_stat(pid)
     return None if stat is None else stat[0]
 
@@ -95,7 +125,11 @@ def process_start(pid: int) -> float | None:
 def process_alive(pid: Any, pid_start: Any = None) -> bool:
     """Whether the daemon recorded in a status file is the process now running under that pid:
     the pid exists as a live process, and started when the status says it did. A zombie (it
-    exited; its parent has not reaped it yet) is not running."""
+    exited; its parent has not reaped it yet) is not running.
+
+    中文：状态文件里记录的 pid 现在是否仍是那个 daemon。/proc 可读时：僵尸进程视为未运行，
+    已知 pid_start 时必须与实际启动时间一致；/proc 不可读（非 Linux）时退回 os.kill(pid, 0) 探测。
+    """
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -124,6 +158,7 @@ def read_status(directory: Path) -> dict[str, Any]:
 
 
 def write_status(directory: Path, **fields: Any) -> dict[str, Any]:
+    """读出现有状态、合并新字段后原子写回，返回合并后的状态。"""
     status = read_status(directory)
     status.update(fields)
     write_json(directory / "status.json", status)
@@ -143,7 +178,11 @@ def new_event_id() -> str:
 
 
 def append_event(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
-    """Append one brain-layer event, capped per field, as its own line."""
+    """Append one brain-layer event, capped per field, as its own line.
+
+    中文：把一条需要主会话处理的事件（各字段按 LIMITS 截断）追加为独立的一行。
+    文件超过 MAX_EVENTS_BYTES 时先轮转为 events.jsonl.1，只保留一份旧文件。
+    """
     event = {"event_id": new_event_id(), "ts": time.time()}
     event.update({key: str(record.get(key) or "")[:limit] for key, limit in LIMITS.items()})
     path = directory / "events.jsonl"
@@ -162,6 +201,11 @@ def read_events(path: Path, offset: int) -> tuple[list[dict[str, Any]], int]:
     """The complete JSON lines from *offset* on, and the offset after them.
 
     A line without its newline is a write in progress: it is left for the next read.
+
+    中文：从 offset 起读取完整的 JSON 行，返回（记录列表，新的偏移量）。
+    没有换行符的行说明 daemon 还在写，留到下次读取；无法解析或缺少 event_id 的行
+    跳过，但偏移量照常推进。
+    
     """
     try:
         with open(path, "rb") as f:
@@ -186,7 +230,11 @@ def read_events(path: Path, offset: int) -> tuple[list[dict[str, Any]], int]:
 
 def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dict[str, Any]:
     """A ``watcher_event`` shaped like a process watch event: the gateway's existing routing,
-    profile scope, delivery identity and retry path all read these same fields."""
+    profile scope, delivery identity and retry path all read these same fields.
+
+    中文：把一条记录和路由信息组装成 watcher_event。字段结构与 ProcessRegistry._watch_event_base
+    写出的一致，这样 gateway 现有的路由、profile 作用域、投递身份和重试逻辑可以直接复用。
+    """
     parent_session_id = str(route.get("parent_session_id") or "")
     return {
         "type": "watcher_event",
@@ -223,6 +271,10 @@ def drain_watcher_events(home: Any, offsets: dict[str, int], put: Callable[[dict
     (a gateway that just started under a daemon that kept running) the whole file is read once and
     only the lines inside the boot window are delivered; the older ones are dropped, never
     replayed as if they had just happened. ``put`` is ``completion_queue.put``.
+
+    中文：把各个 daemon 自上次调用以来新写入的事件移到队列，返回移动的条数。
+    offsets 以 kind 目录为键；某个目录的 events.jsonl 不存在时（daemon 还没有上报过）
+    会清掉该目录的偏移量。
     """
     now = time.time() if now is None else now
     moved = 0

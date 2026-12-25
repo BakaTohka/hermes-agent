@@ -5,6 +5,15 @@ It starts ONE resident host process (``tools/watchers/daemon.py``) that blocks o
 channel with no model call, answers what needs no main-session memory itself, and reports
 everything else to the main session as a single ``[WATCHER <kind>] {...}`` line through the
 gateway's notification queue. There is nothing to resume afterwards: the listener never ended.
+
+【中文说明】
+职责：``watcher`` 模型工具——启动、停止、查询一个“零 token”的常驻频道监听器。
+- 它是“用 delegate_task 子代理当监听器”的轻量替代：只起一个常驻宿主机进程（``tools/watchers/daemon.py``），
+  阻塞等待频道事件，期间不调用模型。
+- 不需要主会话记忆的事件由 daemon 自己应答；其余事件经 gateway 的通知队列，以一行
+  ``[WATCHER <kind>] {...}`` 唤醒主会话。
+- 监听器不会结束，所以没有需要 resume 的东西。本文件只做进程管理与工具入口：
+  判定逻辑在 ``watchers/reflex.py``，文件交换在 ``watchers/spool.py``。
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ from typing import Any
 
 from tools.registry import registry
 
+# 启动后等待 daemon 报告 running 的最长时间 / stop 时等待其退出的最长时间 / 心跳超过该秒数判为 stale。
 START_WAIT_S = 5.0
 STOP_WAIT_S = 5.0
 HEARTBEAT_STALE_S = 90.0
@@ -54,6 +64,7 @@ WATCHER_SCHEMA: dict[str, Any] = {
     },
 }
 
+# 在没有 gateway 通知循环的会话里（一次性运行、托管 agent、Kanban、worker 进程）收不到上报，统一用此理由拒绝。
 _REFUSED_HOSTED = (
     "watcher is unavailable in this session: it needs the gateway's notification loop to deliver "
     "its reports (a one-shot run, a hosted agent, a Kanban or worker process has none)."
@@ -61,21 +72,28 @@ _REFUSED_HOSTED = (
 
 
 def _result(**fields: Any) -> str:
+    """工具返回值统一为一个紧凑 JSON 对象（保留非 ASCII 字符）。"""
     return json.dumps(fields, ensure_ascii=False)
 
 
 def _refusal(text: str, **fields: Any) -> str:
+    """统一格式的拒绝结果：ok=False，error 为给模型看的原因。"""
     return _result(ok=False, error=text, **fields)
 
 
 def _config() -> dict[str, Any]:
+    """读取当前配置；延迟导入，避免模块加载期就依赖配置模块。"""
     from hermes_cli.config import load_config
     return load_config()
 
 
 def _session_route() -> dict[str, Any]:
     """Who the daemon's reports wake: this session's route, as a background process's own
-    notification carries it. Session identifiers only; nothing here is a credential."""
+    notification carries it. Session identifiers only; nothing here is a credential.
+
+    中文：即“daemon 的上报要唤醒谁”。字段与后台进程自身通知携带的路由一致，只含会话标识，
+    不含任何凭据；started_at 为调用 start 的时刻。
+    """
     from gateway.session_context import get_session_env
 
     def env(name: str) -> str:
@@ -95,7 +113,12 @@ def _session_route() -> dict[str, Any]:
 
 
 def _delivery_refusal() -> str | None:
-    """Why this session cannot receive a watcher's report, or None when it can."""
+    """Why this session cannot receive a watcher's report, or None when it can.
+
+    中文：返回当前会话无法接收 watcher 上报的原因，可以接收则返回 None。判定顺序：
+    worker 进程或托管环境 -> 委派子代理上下文 -> 不支持异步投递 -> 不在 gateway 进程内
+    （没有空闲循环来投递）。最后一项的判断模块导入失败时不拦截（拿不到依据就不误拒）。
+    """
     from agent.delegation_context import is_delegated_child_context
     from agent.runtime_session_store import is_worker_process
     from gateway.session_context import async_delivery_supported
@@ -118,14 +141,21 @@ def _delivery_refusal() -> str | None:
 
 
 def _expand(value: str) -> str:
-    """``${NAME}`` references replaced from this process's environment."""
+    """``${NAME}`` references replaced from this process's environment.
+
+    中文：把 ``${NAME}`` 用本进程的环境变量替换；未定义的变量替换为空串。
+    """
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), value)
 
 
 def channel_token(config: dict[str, Any], kind: str) -> str:
     """The channel's bearer token for its daemon: the ``TOHKA_MCP_TOKEN`` environment variable, else
     the token inside the ``Authorization`` header of the channel's MCP server entry. Kept for the
-    daemon's environment only: never returned, logged or written anywhere."""
+    the daemon's environment only: never returned, logged or written anywhere.
+
+    中文：取频道 daemon 用的 bearer token——优先环境变量 TOHKA_MCP_TOKEN，否则取 MCP 条目
+    Authorization 头里 Bearer 之后的部分。只放进 daemon 的环境变量，绝不返回、记日志或落盘。
+    """
     if kind == "tohka":
         if os.environ.get("TOHKA_MCP_TOKEN", "").strip():
             return os.environ["TOHKA_MCP_TOKEN"].strip()
@@ -137,6 +167,7 @@ def channel_token(config: dict[str, Any], kind: str) -> str:
 
 
 def _server_url(config: dict[str, Any]) -> str:
+    """tohka 后端地址：优先环境变量 TOHKA_SERVER_URL，否则用 MCP 条目的 url 去掉结尾的 /mcp。"""
     if os.environ.get("TOHKA_SERVER_URL", "").strip():
         return os.environ["TOHKA_SERVER_URL"].strip()
     from tools.watchers.tohka import server_url_from_mcp
@@ -147,7 +178,11 @@ def _server_url(config: dict[str, Any]) -> str:
 def _daemon_env() -> dict[str, str]:
     """The daemon runs with this process's import path: the checkout and the site-packages its
     interpreter loaded its dependencies from (the checkout's launcher is isolated, so a plain
-    interpreter would find neither). The standard library is left to the interpreter."""
+    interpreter would find neither). The standard library is left to the interpreter.
+
+    中文：daemon 复用本进程的导入路径——仓库根目录，加上本解释器实际加载依赖的 site-packages
+    （检出目录的启动器是隔离的，普通解释器两者都找不到）。标准库交给解释器自己。
+    """
     root = Path(__file__).resolve().parents[1]
     own = {str(Path(p).resolve()) for p in sysconfig.get_paths().values() if p}
     entries = [str(root)] + [p for p in sys.path if p and os.path.isdir(p)
@@ -158,6 +193,11 @@ def _daemon_env() -> dict[str, str]:
 
 
 def _spawn_daemon(kind: str, directory: Path, server_url: str, token: str) -> subprocess.Popen:
+    """以独立会话启动 daemon 子进程，并把 Popen 对象记入 _SPAWNED 以便回收。
+
+    stdout 丢弃、stderr 追加到 daemon.log；token 只经环境变量传递，为空时还要从继承的
+    环境里摘掉旧值，避免 daemon 误用宿主机上的 token。
+    """
     root = Path(__file__).resolve().parents[1]
     # The script, not ``-m tools.watchers.daemon``: a module run puts the working directory first
     # on the import path, where an unrelated ``tools/`` folder would shadow this one.
@@ -182,7 +222,15 @@ _SPAWNED: dict[str, subprocess.Popen] = {}
 
 
 def _liveness(directory: Path) -> dict[str, Any]:
-    """The daemon's status file corrected against the process table."""
+    """The daemon's status file corrected against the process table.
+
+    中文：用进程表校正 status.json 里的状态。state 取值：
+    - not_started：状态文件里没有 pid；
+    - stopped：进程已不在（原状态为 running 时顺手把文件改成 stopped）；
+    - dead：进程已不在，但状态既不是 running 也不是 stopped；
+    - stale：进程还在，但心跳超过 HEARTBEAT_STALE_S；
+    - running：其余情况。
+    """
     from tools.watchers.spool import process_alive, read_status, write_status
 
     status = read_status(directory)
@@ -202,6 +250,7 @@ def _liveness(directory: Path) -> dict[str, Any]:
 
 
 def _summary(kind: str, live: dict[str, Any]) -> dict[str, Any]:
+    """把状态文件整理成给模型看的摘要（pid、运行时长、最近心跳、连接状态、计数器、端点概要）。"""
     status = live["status"]
     beat = status.get("heartbeat_at")
     return {
@@ -219,6 +268,12 @@ def _summary(kind: str, live: dict[str, Any]) -> dict[str, Any]:
 
 
 def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
+    """启动 watcher，返回一个 JSON 结果。
+
+    步骤：当前会话能否接收上报 -> 该 kind 是否有适配器 -> 已在运行则直接返回现状 ->
+    取 token 并拉起 daemon -> 最多等 START_WAIT_S，直到状态为 running 且 pid 与新进程一致，
+    然后写入本次会话的路由。启动失败时在结果里带上退出码和日志尾部。
+    """
     from tools.watchers import load_adapter
     from tools.watchers.spool import state_dir, write_route
     from hermes_constants import get_hermes_home
@@ -234,6 +289,7 @@ def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
         return _refusal(str(exc), kind=kind)
     directory = state_dir(get_hermes_home(), kind)
     live = _liveness(directory)
+    # 进程还在（包括心跳过期）就不重复启动，直接返回现状。
     if live["state"] in ("running", "stale"):
         return _result(ok=True, action="start", already_running=True, **_summary(kind, live))
     token = channel_token(config, kind)
@@ -262,11 +318,13 @@ def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
 
 
 def _stop(kind: str, **_: Any) -> str:
+    """停止 watcher：先发 SIGTERM，最多等 STOP_WAIT_S，仍在运行则发 SIGKILL；最后把状态文件写成 stopped。"""
     from tools.watchers.spool import process_alive, read_status, state_dir, write_status
     from hermes_constants import get_hermes_home
 
     directory = state_dir(get_hermes_home(), kind)
     live = _liveness(directory)
+    # 本来就没在运行：只把状态文件纠正为 stopped。
     if live["state"] not in ("running", "stale"):
         write_status(directory, state="stopped")
         return _result(ok=True, action="stop", kind=kind, watcher_id=f"watcher-{kind}", state="stopped",
@@ -295,6 +353,7 @@ def _stop(kind: str, **_: Any) -> str:
 
 
 def _status(kind: str, **_: Any) -> str:
+    """报告 watcher 当前状态（不改变任何东西）。"""
     from tools.watchers.spool import state_dir
     from hermes_constants import get_hermes_home
 
@@ -303,7 +362,11 @@ def _status(kind: str, **_: Any) -> str:
 
 
 def watcher(action: str = "status", kind: str = "", **kwargs: Any) -> str:
-    """``watcher(action='start'|'stop'|'status', kind=...)``: one compact JSON object."""
+    """``watcher(action='start'|'stop'|'status', kind=...)``: one compact JSON object.
+
+    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status；
+    ValueError / OSError（非法 kind、状态目录不可读等）统一转成拒绝结果，不把异常抛给模型。
+    """
     action = str(action or "status").strip().lower()
     kind = str(kind or "").strip().lower()
     if action not in ("start", "stop", "status"):

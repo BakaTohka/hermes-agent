@@ -9,6 +9,14 @@ reconnect.
 Speaking goes back over the same socket (``speak_chunk``: one line, synthesized and played in
 order by the backend). A gesture and the gaze that goes with a desktop-pet touch are MCP tools,
 called best effort: they change nothing about the answer when the MCP endpoint refuses.
+
+【中文说明】
+职责：Tohka-sama 频道的适配器，连接后端的 agent WebSocket（``/ws/agent``）。
+- 只维持一条长连接（``auto_thinking=1``，不带 ``one_shot``）：后端交出事件的同时打开立绘的
+  思考姿势；连接收到的每个事件都进入适配器自己的队列，事件之间不会丢失。
+- 读循环自行重连；断线期间后端保留队列，重连后补发。
+- 说话走同一条 socket（``speak_chunk``：由后端按顺序合成并播放）。手势和注视方向是 MCP 工具，
+  尽力调用：MCP 端点拒绝时不影响应答本身。
 """
 
 from __future__ import annotations
@@ -21,6 +29,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+# 重连退避序列（秒）/ 鉴权失败(4401)后的重试间隔 / 读超时（超时则发 ping 保活）/
+# MCP 调用超时 / MCP 失败后的静默期。
 BACKOFF_S = (1, 2, 5, 10, 30)
 AUTH_RETRY_S = 60.0
 READ_TIMEOUT_S = 30.0
@@ -29,7 +39,10 @@ MCP_RETRY_AFTER_S = 300.0
 
 
 def build_ws_url(server_url: str) -> str:
-    """``/ws/agent`` of *server_url*, with the thinking pose switched on per consumed event."""
+    """``/ws/agent`` of *server_url*, with the thinking pose switched on per consumed event.
+
+    中文：把 http(s) 地址换成 ws(s)，并拼上 /ws/agent?auto_thinking=1。
+    """
     base = str(server_url or "").strip().rstrip("/")
     if base.startswith("https://"):
         base = "wss://" + base[8:]
@@ -39,18 +52,25 @@ def build_ws_url(server_url: str) -> str:
 
 
 def server_url_from_mcp(mcp_url: str) -> str:
-    """The backend's origin: its MCP URL without ``/mcp``."""
+    """The backend's origin: its MCP URL without ``/mcp``.
+
+    中文：由 MCP 地址得到后端源地址，即去掉结尾的 /mcp。
+    """
     return re.sub(r"/mcp/?$", "", str(mcp_url or "").strip())
 
 
 class PetLadder:
     """How many touches came since the last voice turn, so the same touch escalates instead of
     repeating one reaction (soft, teasing, mock sigh, then deadpan and short). In memory only:
-    a restarted daemon starts the ladder over."""
+    a restarted daemon starts the ladder over.
+
+    中文：记录“上一次语音回合之后被摸了几次”，让同一种触摸逐级升级反应，而不是重复同一句
+    （温柔 -> 俏皮 -> 假装叹气 -> 面无表情且简短）。只存在内存里，daemon 重启后从头开始。
+    """
 
     WINDOW_S = 120.0
     _STEPS = (
-        # expr, end_expr, style, tone, gestures
+        # expr, end_expr, style, tone, gestures —— 依次为：表情、结束表情、风格、语气、可选手势
         ("にこ", "にこ", "Happy", "soft", ("tilt_head", "lean_in", "nod")),
         ("ω", "にこ", "Happy", "playful", ("bounce", "tilt_head", "lean_in")),
         ("閉じ目", "にこ", "Neutral", "patient", ("shake_head", "tilt_head", "nod")),
@@ -65,15 +85,22 @@ class PetLadder:
         self.last_gesture = ""
 
     def voice(self) -> None:
+        """用户发过言：触摸计数归零，下次触摸从最轻的一级重新开始。"""
         self.since_voice = 0
         self.taps = 0
 
     def cue(self, action: str, zone: str = "body") -> dict[str, Any]:
+        """根据动作和近期触摸次数，生成本次事件的表情、语气、手势和台词预算等提示。
+
+        距上次触摸超过 WINDOW_S 则重新计数；连续 3 次以上没得到语音回应时，
+        phrase_budget 为 low，提示模型只回一个短句。
+        """
         now = self._clock()
         if now - self.last_pet_at > self.WINDOW_S:
             self.taps = 0
         self.last_pet_at = now
         self.since_voice += 1
+        # 抚摸和双击有固定反应；普通点击按次数沿 _STEPS 升级（超出则停在最后一级）。
         if action == "pat":
             expr, end_expr, style, tone, gestures = "照れ", "閉じ目", "Happy", "shy", ("lean_in", "tilt_head", "nod")
         elif action == "double_tap":
@@ -81,6 +108,7 @@ class PetLadder:
         else:
             self.taps += 1
             expr, end_expr, style, tone, gestures = self._STEPS[min(self.taps, len(self._STEPS)) - 1]
+        # 手势尽量不与上一次重复。
         gesture = next((g for g in gestures if g != self.last_gesture), gestures[0])
         self.last_gesture = gesture
         return {"action": action or "tap", "zone": zone, "expr": expr, "end_expr": end_expr, "style": style,
@@ -89,7 +117,12 @@ class PetLadder:
 
 
 class TohkaAdapter:
-    """``next_event`` / ``present`` / ``close`` as ``tools.watchers`` documents them."""
+    """``next_event`` / ``present`` / ``close`` as ``tools.watchers`` documents them.
+
+    中文：按 ``tools.watchers`` 的约定实现 next_event / present / close 的 tohka 适配器。
+    构造参数 connect / sleep / mcp_call 只用于测试注入；缺省使用真实的 WebSocket 连接、
+    asyncio.sleep 和 MCP 调用。
+    """
 
     kind = "tohka"
 
@@ -113,13 +146,16 @@ class TohkaAdapter:
 
     # ── connection ─────────────────────────────────────────────────────────────
     def _headers(self) -> dict[str, str] | None:
+        """有 token 时返回 Authorization 头，否则不带。"""
         return {"Authorization": f"Bearer {self._token}"} if self._token else None
 
     def start(self) -> None:
+        """启动后台读循环（重复调用无效果）。"""
         if self._task is None:
             self._task = asyncio.get_running_loop().create_task(self._read_loop())
 
     async def _connect_once(self) -> Any:
+        """建立一条连接（10 秒握手超时、20 秒 ping 保活）。websockets 延迟导入，缺依赖时才在这里报错。"""
         if self._connect is not None:
             return await self._connect()
         import websockets
@@ -128,6 +164,12 @@ class TohkaAdapter:
                                         close_timeout=3.0)
 
     async def _read_loop(self) -> None:
+        """后台读循环：连接、把 injection 事件放入队列、断线后按退避重连，直到 close()。
+
+        收到 hello 才算连接成功（connected = True，退避计数归零）；读超时则发 ping 保活。
+        鉴权失败（关闭码 4401）时向队列放一条 error 事件，并等 AUTH_RETRY_S 再试，
+        避免拿着错误的 token 高频重连。
+        """
         retry = 0
         while not self._closed:
             try:
@@ -173,6 +215,7 @@ class TohkaAdapter:
         self.connected = False
 
     async def close(self) -> None:
+        """停止读循环并等待其结束；之后不再重连。"""
         self._closed = True
         task, self._task = self._task, None
         if task is not None:
@@ -184,7 +227,11 @@ class TohkaAdapter:
 
     # ── events ─────────────────────────────────────────────────────────────────
     async def next_event(self) -> dict[str, Any]:
-        """The next injection as ``{"source", "text", "priority", "meta"}``."""
+        """The next injection as ``{"source", "text", "priority", "meta"}``.
+
+        中文：阻塞到队列里有事件再返回。用户发言会重置触摸阶梯；pet 事件会补上阶梯给出的
+        表情 / 手势提示。
+        """
         item = await self._queue.get()
         source = str(item.get("source") or "system")
         meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
@@ -199,6 +246,7 @@ class TohkaAdapter:
 
     # ── speaking ────────────────────────────────────────────────────────────────
     async def _send(self, payload: dict[str, Any]) -> bool:
+        """经当前连接发一帧 JSON；未连接或发送失败返回 False，不抛异常。"""
         ws = self._ws
         if ws is None:
             return False
@@ -209,11 +257,16 @@ class TohkaAdapter:
         return True
 
     async def hold(self, active: bool) -> bool:
+        """开关后端的“思考中”姿势。"""
         return await self._send({"type": "action", "action": "thinking", "active": bool(active)})
 
     async def _mcp(self, name: str, arguments: dict[str, Any]) -> None:
         """A best-effort MCP tool. After a failure the adapter stops asking for five minutes, so an
-        unreachable MCP endpoint costs one short timeout instead of three per event."""
+        an unreachable MCP endpoint costs one short timeout instead of three per event.
+
+        中文：尽力调用一个 MCP 工具。失败后五分钟内不再尝试，这样 MCP 端点不可达时
+        每个事件只损耗一次短超时，而不是三次。
+        """
         if time.monotonic() < self._mcp_down_until:
             return
         ok = await asyncio.to_thread(self._mcp_call, self.server_url, self._token, name, arguments)
@@ -221,7 +274,11 @@ class TohkaAdapter:
             self._mcp_down_until = time.monotonic() + MCP_RETRY_AFTER_S
 
     async def present(self, reply: dict[str, Any], *, pet: bool = False) -> bool:
-        """Show one reflex-layer answer. True when the line was handed to the backend."""
+        """Show one reflex-layer answer. True when the line was handed to the backend.
+
+        中文：呈现一条反射层应答。顺序：撤下思考姿势 -> （pet 时）看向屏幕 -> 触发手势 ->
+        发送 speak_chunk -> （pet 时）看回镜头。只有台词发送成功才返回 True。
+        """
         await self.hold(False)  # the backend raised the thinking pose when it handed the event over
         if pet:
             await self._mcp("tohka_set_gaze", {"target": "screen"})
@@ -236,7 +293,10 @@ class TohkaAdapter:
 
 
 def _parse_answer(raw: str) -> Any:
-    """A JSON body, or the JSON carried in the server-sent events a streamable MCP server sends."""
+    """A JSON body, or the JSON carried in the server-sent events a streamable MCP server sends.
+
+    中文：响应可能是普通 JSON，也可能是 streamable MCP 服务返回的 SSE，此时取 ``data:`` 行里的 JSON。
+    """
     try:
         return json.loads(raw)
     except ValueError:
@@ -251,7 +311,10 @@ def _parse_answer(raw: str) -> Any:
 
 def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> tuple[Any, dict[str, str]]:
     """POST JSON to the backend; ``(answer, lower-cased response headers)``. No proxy environment:
-    the backend is on the local network."""
+    the backend is on the local network.
+
+    中文：向后端 POST JSON，返回（解析后的应答，小写的响应头）。不走代理环境变量，因为后端在本地网络。
+    """
     request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=timeout) as response:
@@ -261,6 +324,7 @@ def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: f
 
 
 def _succeeded(answer: Any) -> bool:
+    """MCP 应答是否为成功结果：result 是对象且未标记 isError。"""
     result = answer.get("result") if isinstance(answer, dict) else None
     return isinstance(result, dict) and not result.get("isError")
 
@@ -272,6 +336,9 @@ def mcp_call_tool(server_url: str, token: str, name: str, arguments: dict[str, A
 
     Tried without a session first. A stateful server answers 400 to that; the call is then made
     once more on a session opened for it (``initialize`` -> ``Mcp-Session-Id``).
+
+    中文：先不带会话直接调用；有状态的服务会返回 400，此时再 initialize 建立会话，
+    带上 Mcp-Session-Id 重调一次。非 400 的 HTTP 错误直接判失败。
     """
     url = str(server_url).rstrip("/") + "/mcp"
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

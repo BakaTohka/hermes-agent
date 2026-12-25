@@ -22,6 +22,23 @@ session and publishes its pgid in ``/tmp/hermes-exec-<tag>``; on the host a deta
 watches the wrapper and, once the wrapper is gone (timeout, ``/stop``, process kill, gateway
 death), runs one more ``docker exec`` that TERM/KILLs that pgid. A finished command removes its
 own tag, so the babysitter then finds nothing to kill and exits at once.
+
+【中文说明】
+职责：执行 delegate_task 终端沙箱的 docker 轨道（本机专用，patch F）。``agent.subagent_sandbox``
+只决定子代理的命令“在哪里跑”，本模块负责把它放进常驻的非特权容器 ``hermes-sandbox`` 执行。
+
+- 隔离靠容器本身：只挂载宿主机工作目录（``<HERMES_HOME>/sandbox-workspace`` -> ``/workspace``），
+  以非 root、无 capabilities 运行，容器内看不到 ``/root/.hermes``、宿主机密钥和 docker socket。
+- ``resolve()`` 的安全闸：容器未运行、以 root 运行、带特权，或挂载了 HERMES_HOME 下除工作目录
+  以外的路径 / docker.sock / ``/root`` 时一律拒绝，防止把配错的容器当成沙箱。
+- 密钥注入：``<HERMES_HOME>/keys/sandbox.env``（docker ``--env-file`` 格式，可缺省）交给
+  ``docker exec --env-file``；文件由 docker CLI 自己读取，密钥值不会进入宿主机进程参数、
+  工作目录或日志。
+- 进程清理：杀掉宿主机侧的 ``docker exec`` 客户端不会停止容器内的命令，所以有两道保险——
+  容器内命令放进独立 session，并把 pgid 写入 ``/tmp/hermes-exec-<tag>``；宿主机侧再起一个
+  脱离 wrapper 进程树的 babysitter，wrapper 消失（超时、/stop、被杀、gateway 退出）后
+  再 ``docker exec`` 一次，对该 pgid 发 TERM/KILL。命令正常结束会自删 tag，babysitter
+  无可杀对象随即退出。
 """
 
 from __future__ import annotations
@@ -55,12 +72,14 @@ _cache: tuple[float, Optional[dict[str, Any]]] = (0.0, None)
 
 
 def _warn_once(key: str, msg: str, *args: Any) -> None:
+    """同一 key 的告警只输出一次，避免每次工具调用都重复刷日志。"""
     if key not in _WARNED:
         _WARNED.add(key)
         logger.warning(msg, *args)
 
 
 def _hermes_home() -> str:
+    """Hermes 主目录：优先走 hermes_constants；取不到时退回 $HERMES_HOME 或 ~/.hermes。"""
     try:
         from hermes_constants import get_hermes_home
 
@@ -70,7 +89,11 @@ def _hermes_home() -> str:
 
 
 def _settings() -> dict[str, str]:
-    """``delegation.sandbox_container`` / ``delegation.sandbox_workspace`` (both optional)."""
+    """``delegation.sandbox_container`` / ``delegation.sandbox_workspace`` (both optional).
+
+    中文：读取这两项可选配置（容器名、宿主机工作目录），缺省为 hermes-sandbox 与
+    <home>/sandbox-workspace；配置读不出来时记 debug 日志并沿用默认值，不让沙箱解析因配置问题失败。
+    """
     home = _hermes_home()
     container, workspace = DEFAULT_CONTAINER, os.path.join(home, DEFAULT_WORKSPACE_NAME)
     try:
@@ -85,7 +108,11 @@ def _settings() -> dict[str, str]:
 
 
 def _env_file(settings: dict[str, str]) -> Optional[str]:
-    """The secrets file when present; never an error when absent."""
+    """The secrets file when present; never an error when absent.
+
+    中文：密钥文件存在则返回其路径；不存在不是错误（返回 None，即不注入任何变量）。
+    边界：不是普通文件则不注入；组/其他用户可读只告警一次，仍然注入。
+    """
     path = os.path.join(settings["home"], ENV_FILE_RELPATH)
     try:
         st = os.stat(path)
@@ -100,7 +127,12 @@ def _env_file(settings: dict[str, str]) -> Optional[str]:
 
 
 def _inspect(settings: dict[str, str]) -> Optional[dict[str, Any]]:
-    """Container state when it is usable as the sandbox, else None (reason logged once)."""
+    """Container state when it is usable as the sandbox, else None (reason logged once).
+
+    中文：容器可作为沙箱使用时返回其描述，否则返回 None，原因只告警一次。
+    检查顺序：docker CLI 与容器名合法 -> inspect 成功 -> 正在运行 -> 非 root -> 非特权
+    -> 挂载点安全（见下方循环）。
+    """
     docker = shutil.which("docker")
     name = settings["container"]
     if not docker or not _NAME_RE.match(name):
@@ -137,8 +169,10 @@ def _inspect(settings: dict[str, str]) -> Optional[dict[str, Any]]:
     for mnt in data.get("Mounts") or []:
         src = os.path.realpath(str(mnt.get("Source") or ""))
         dst = str(mnt.get("Destination") or "")
+        # 宿主机源路径在 HERMES_HOME 下、但不是工作目录（或其子目录）时属于越界挂载。
         under_home = src == settings["home"] or src.startswith(home)
         is_workspace = src == settings["workspace"] or src.startswith(workspace)
+        # 任一条件成立即拒绝：挂了 docker.sock、容器内目标为空或根目录、目标落在 /root 下、或越界挂载。
         bad = (
             "docker.sock" in src or "docker.sock" in dst or dst in ("", "/")
             or dst == "/root" or dst.startswith("/root/")
@@ -151,7 +185,11 @@ def _inspect(settings: dict[str, str]) -> Optional[dict[str, Any]]:
 
 
 def resolve() -> Optional[dict[str, Any]]:
-    """Sandbox container description (30s cached) or None when the docker track is unusable."""
+    """Sandbox container description (30s cached) or None when the docker track is unusable.
+
+    中文：结果缓存 30 秒（失败结果同样缓存，避免每次调用都 docker inspect）；
+    解析过程中的任何异常都按“不可用”处理，不向外抛。
+    """
     global _cache
     now = time.monotonic()
     if 0 <= now - _cache[0] < _CACHE_TTL_SECS:
@@ -166,11 +204,16 @@ def resolve() -> Optional[dict[str, Any]]:
 
 
 def available() -> bool:
+    """docker 轨道当前是否可用。"""
     return resolve() is not None
 
 
 def container_cwd(cwd: str, workspace: str) -> Optional[str]:
-    """Container path for a host *cwd* under the workspace; None for every other host path."""
+    """Container path for a host *cwd* under the workspace; None for every other host path.
+
+    中文：先对 cwd 做 realpath，防止用符号链接绕过“必须在工作目录下”的限制；
+    工作目录以外的宿主机路径一律返回 None，由调用方决定如何提示。
+    """
     real = os.path.realpath(cwd or "")
     if real == workspace:
         return CONTAINER_WORKSPACE
@@ -180,6 +223,13 @@ def container_cwd(cwd: str, workspace: str) -> Optional[str]:
 
 
 def _container_script(command: str, tag: str, note: str) -> str:
+    """在容器内执行的包装脚本（交给 ``bash -c``）。
+
+    设计要点：用 setsid 把用户命令放进独立 session，并把 pgid（负的 pid）写入 tag 文件，
+    供宿主机侧 babysitter 事后清理。写 tag 失败意味着无法保证事后可清理，此时直接 KILL
+    自己并以拒绝码退出。命令结束时删除 tag 文件并原样返回其退出码；note 非空时
+    （例如 cwd 不在工作目录下的提示）先输出到 stderr。
+    """
     q = shlex.quote
     tag_file = f"/tmp/hermes-exec-{tag}"
     inner = (f"printf '%s\\n' {q(note)} >&2; {command}") if note else command
@@ -193,7 +243,11 @@ def _container_script(command: str, tag: str, note: str) -> str:
 
 
 def _babysitter_script(docker: str, container: str, tag_file: str) -> str:
-    """Runs detached on the host: once the wrapper pid ($1) is gone, kill the container-side pgid."""
+    """Runs detached on the host: once the wrapper pid ($1) is gone, kill the container-side pgid.
+
+    中文：在宿主机上脱离 wrapper 运行。轮询 wrapper 的 pid（$1），消失后读出容器内 tag 文件
+    里的 pgid，先 TERM、等 3 秒再 KILL，最后删除 tag 文件。
+    """
     q = shlex.quote
     kill_side = (
         f"g=$(cat {q(tag_file)} 2>/dev/null); if [ -n \"$g\" ]; then kill -TERM -- \"$g\" 2>/dev/null; sleep 3; "
@@ -207,7 +261,14 @@ def _babysitter_script(docker: str, container: str, tag_file: str) -> str:
 
 
 def wrap(command: str, cwd: str = "", info: Optional[dict[str, Any]] = None) -> str:
-    """Rewrite *command* into one shell command line that runs it inside the sandbox container."""
+    """Rewrite *command* into one shell command line that runs it inside the sandbox container.
+
+    中文：把 command 改写为一条在沙箱容器内执行它的 shell 命令行。边界：
+    - docker 轨道不可用（info 为空）时原样返回 command；
+    - cwd 在宿主机工作目录下则换算为容器内路径并设为工作目录；否则在容器的 /workspace 运行，
+      并把提示写到 stderr；
+    - 末尾把 docker exec 放入后台，另起 babysitter（双 fork，见下方注释），最后 wait 并透传退出码。
+    """
     info = info or resolve()
     if info is None:
         return command
@@ -243,5 +304,8 @@ def wrap(command: str, cwd: str = "", info: Optional[dict[str, Any]] = None) -> 
 
 
 def refuse_command(reason: str) -> str:
-    """A command line that does nothing but explain why the sandbox refused to run."""
+    """A command line that does nothing but explain why the sandbox refused to run.
+
+    中文：生成一条只向 stderr 输出拒绝原因、并以 _REFUSED_EXIT 退出的命令行。
+    """
     return f"printf '%s\\n' {shlex.quote('[subagent-sandbox] ' + reason)} >&2; exit {_REFUSED_EXIT}"
