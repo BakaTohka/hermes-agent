@@ -15,7 +15,7 @@ import pytest
 
 from tests.tools.watcher_fakes import FakeTohkaBackend, stub_gateway_intent_probe
 from tools.watchers import spool
-from tools.watchers.daemon import WatcherDaemon
+from tools.watchers.daemon import WatcherDaemon, sync_every_from_env
 from tools.watchers.tohka import PetLadder, TohkaAdapter, build_ws_url, mcp_call_tool, server_url_from_mcp
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -222,7 +222,7 @@ async def test_reflex_events_are_answered_on_the_channel_and_never_spooled(tmp_p
     assert [reply["ja"] for reply, _ in adapter.presented] == ["なんだ？", "なんだ？"]
     assert [pet for _, pet in adapter.presented] == [True, False]
     assert not (tmp_path / "events.jsonl").exists(), "nothing wakes the main session"
-    assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0}
+    assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0, "sync": 0}
     assert [(r["source"], r["text"], r["zh"]) for r in daemon._recent] == [
         ("user", "你好", "reflex"), ("tohka", "なんだ？", "怎么了？")], (
         "the daemon remembers only what just happened: what was said and how it was handled, what was answered")
@@ -248,13 +248,13 @@ async def test_brain_events_become_one_spool_line(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path):
+async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path, capfd):
     def decide(event, recent):
         if event["source"] == "user":
             raise RuntimeError("decider crashed")
         return {"route": "escalate", "intent": "x"}
 
-    events = [{"source": "user", "text": "x"}, {"source": "system", "text": "y"}]
+    events = [{"source": "user", "text": "spoken-words-alpha"}, {"source": "system", "text": "spoken-words-beta"}]
     daemon, _ = _daemon(tmp_path, events, decide)
     assert await daemon.handle(events[0]) == "failed"
     assert await daemon.handle(events[1]) == "escalate"
@@ -268,6 +268,107 @@ async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path):
     daemon2 = WatcherDaemon(kind="tohka", directory=tmp_path, adapter=adapter,
                             decide=lambda e, r: {"route": "reflex", "reply": {"ja": "a"}})
     assert await daemon2.handle({"source": "pet"}) == "failed"
+    # daemon.log (stderr) names the source, the outcome and the error type, never what was said.
+    log = capfd.readouterr().err
+    assert "source=user outcome=failed" in log and "error=RuntimeError" in log
+    assert "source=system outcome=escalate" in log and "source=pet outcome=failed" in log
+    assert "spoken-words" not in log and "channel down" not in log
+
+
+# ── periodic sync ─────────────────────────────────────────────────────────────
+
+def _local_daemon(tmp_path, sync_every=3):
+    """A daemon whose reflex layer answers every line itself; escalation only for a weather question."""
+    def decide(event, recent):
+        if "天气" in str(event.get("text") or ""):
+            return {"route": "escalate", "intent": "asks for the weather"}
+        return {"route": "reflex", "reply": {"ja": "むう", "zh": "唔"}}
+
+    daemon, _ = _daemon(tmp_path, [], decide)
+    daemon._sync_every = sync_every
+    return daemon
+
+
+def _spooled(tmp_path):
+    return spool.read_events(tmp_path / "events.jsonl", 0)[0]
+
+
+@pytest.mark.asyncio
+async def test_every_n_locally_answered_turns_one_sync_line_reaches_the_main_session(tmp_path):
+    daemon = _local_daemon(tmp_path, sync_every=3)
+    assert await daemon.handle({"source": "pet", "text": ""}) == "reflex"  # a touch is not a turn
+    for n, text in enumerate(["嗯", "喂喂", "在吗", "哈哈"]):
+        assert await daemon.handle({"source": "user", "text": text}) == "reflex"
+        assert len(daemon.adapter.presented) == n + 2, "every line is still answered on the channel"
+        if n < 2:
+            assert not (tmp_path / "events.jsonl").exists(), "the main session is not woken before the threshold"
+    records = _spooled(tmp_path)
+    assert len(records) == 1, "one sync line after three locally answered turns"
+    assert records[0]["intent"].startswith("Sync only, no reply needed")
+    assert all(t in records[0]["intent"] for t in ["嗯", "喂喂", "在吗"]), "the summary says what was said"
+    assert (daemon.counters["sync"], daemon.counters["escalate"], daemon._sync_turns) == (1, 0, ["哈哈"]), (
+        "the count starts over right after a sync: the fourth turn is the first of the next batch")
+    await daemon.handle({"source": "user", "text": "哦"})  # the second turn of the new batch
+    assert len(_spooled(tmp_path)) == 1
+    await daemon.handle({"source": "user", "text": "在"})
+    assert len(_spooled(tmp_path)) == 2, "the third turn of the new batch syncs again"
+
+
+@pytest.mark.asyncio
+async def test_a_normal_report_resets_the_sync_count(tmp_path):
+    daemon = _local_daemon(tmp_path, sync_every=3)
+    for text in ["嗯", "喂喂"]:
+        await daemon.handle({"source": "user", "text": text})
+    await daemon.handle({"source": "user", "text": "明天天气？"})  # escalates: the main session is awake
+    for text in ["哦", "哈"]:
+        await daemon.handle({"source": "user", "text": text})
+    assert len(_spooled(tmp_path)) == 1, "two turns since the report, then a third: not yet"
+    await daemon.handle({"source": "user", "text": "在"})
+    records = _spooled(tmp_path)
+    assert len(records) == 2 and records[1]["intent"].startswith("Sync only"), "only what came after the report"
+    assert "明天天气" not in records[1]["intent"]
+
+
+@pytest.mark.asyncio
+async def test_the_sync_threshold_comes_from_the_environment_and_can_be_switched_off(tmp_path, monkeypatch):
+    assert sync_every_from_env({}) == 5
+    assert sync_every_from_env({"HERMES_WATCHER_SYNC_EVERY": " 2 "}) == 2
+    assert sync_every_from_env({"HERMES_WATCHER_SYNC_EVERY": "soon"}) == 5, "a bad value falls back to the default"
+    monkeypatch.setenv("HERMES_WATCHER_SYNC_EVERY", "0")
+    daemon = _daemon(tmp_path, [], lambda e, r: {"route": "reflex", "reply": {"ja": "む"}})[0]
+    assert daemon._sync_every == 0
+    for _ in range(6):
+        await daemon.handle({"source": "user", "text": "嗯"})
+    assert not (tmp_path / "events.jsonl").exists() and daemon.counters["sync"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_does_not_cancel_the_fetch_in_flight(tmp_path):
+    class _CountingAdapter(_FakeAdapter):
+        cancelled = 0
+
+        async def next_event(self):
+            try:
+                return await super().next_event()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+
+    adapter = _CountingAdapter([])  # nothing arrives until the test says so: several heartbeat intervals pass
+    daemon, _ = _daemon(tmp_path, [], lambda e, r: {"route": "reflex", "reply": {"ja": "ん"}}, adapter=adapter)
+    daemon._heartbeat_s = 0.02
+    task = asyncio.get_running_loop().create_task(daemon.run())
+    try:
+        first = spool.read_status(tmp_path).get("heartbeat_at")
+        await _until(lambda: spool.read_status(tmp_path).get("heartbeat_at", 0) - (first or 0) > 0.1, timeout=5)
+        assert adapter.cancelled == 0, "heartbeat intervals leave the pending fetch alone"
+        adapter._events.put_nowait({"source": "idle", "text": "prompt"})
+        await _until(lambda: daemon.counters["reflex"] == 1, timeout=5)
+        assert adapter.cancelled == 0
+    finally:
+        daemon.request_stop()
+        await asyncio.wait_for(task, 10)
+    assert spool.read_status(tmp_path)["state"] == "stopped"
 
 
 @pytest.mark.asyncio

@@ -1,22 +1,30 @@
 """The watcher's reflex layer: ONE stateless small-model call per event, or none.
 
 The daemon calls :func:`decide` with an event and gets back either a reflex-layer answer the
-channel shows at once (a pet tap, an idle prompt, a greeting that needs no main-session memory)
-or a brain-layer report for the main session (everything else, with the intent already
-summarized so the wake is one line).
+channel shows at once (a pet tap, an idle prompt, a line from the listener that carries no
+content) or a brain-layer report for the main session (everything the listener actually says,
+with the intent already summarized so the wake is one line).
 
-Each call is its own request: the system prompt, the event and at most ``RECENT_LINES`` lines
-of what this daemon just said. Nothing accumulates, so the cost of a call never grows with the
-daemon's uptime. The endpoint is the profile's ``delegation`` route (``group/auto`` by default),
-resolved through Hermes' own resolver and held in memory only.
+Routing rule for what the listener says: only a line that means nothing stays here (a filler, a
+microphone misfire, a bare "在吗"). Any line with content goes to the main session, first of all
+a change of state, plan or mood (:func:`is_state_change` never even spends a reflex call).
+:func:`sync_notice` is the periodic one-line summary the daemon sends after several turns in a
+row were answered locally, so the main session still learns what was said.
 
-When the call fails, the event still ends somewhere safe: a pet or idle event gets a rule-based
-line (:func:`canned_reply`), anything the user said goes to the main session uns summarized.
+Each call is its own request: the system prompt, the event and at most ``RECENT_LINES`` lines of
+what this daemon just said, so the cost never grows with the daemon's uptime. The endpoint is the
+profile's ``delegation`` route, resolved through Hermes' own resolver and held in memory only.
+
+调用失败时，事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
 
 【中文说明】
 职责：watcher 的反射层——每个事件至多一次无状态的小模型调用，也可能完全不调用。
-- ``decide`` 接收一个事件，返回两种结果之一：反射层应答（摸头、闲置提示、不需要主会话记忆的
-  问候等，由频道立即呈现）；或上报主会话的事件（其余情况，意图已总结好，唤醒时只需一行）。
+- ``decide`` 接收一个事件，返回两种结果之一：反射层应答（摸头、闲置提示、没有任何实际内容的
+  话语），由频道立即呈现；或上报主会话的事件（其余情况，意图已总结好，唤醒时只需一行）。
+- 用户话语的路由原则：只有“毫无意义”的话才留在本地——语气词、麦克风误触发的杂音、
+  单纯的“在吗/喂喂”。凡是带实际内容的话都上报；其中状态、行程、情绪的变动
+  （``is_state_change``）命中关键词后连小模型都不调，直接上报，避免被当成闲聊吞掉。
+- ``sync_notice``：连续若干轮都被本地应答后，daemon 用它生成一行“仅供知晓”的摘要。
 - 每次调用都是独立请求：系统提示 + 当前事件 + 最近 RECENT_LINES 条本 daemon 说过的话，不累积
   历史，所以调用成本不随 daemon 运行时长增长。
 - 端点取 profile 的 delegation 路由（默认 ``group/auto``），经 Hermes 自己的解析器得到，
@@ -51,6 +59,23 @@ VALID_GESTURES = ("", "nod", "shake_head", "tilt_head", "bounce", "lean_in")
 VALID_STYLES = ("Neutral", "Happy", "Angry", "Sad")
 # 系统急停标记：事件文本含该标记，或 priority >= 120，即视为急停。
 KILL_SWITCH_MARK = "[系统急停]"
+
+# 状态 / 行程 / 情绪变动的关键词（中英文，忽略大小写）。用户的话命中其中任意一个，就不交给小模型
+# 判定，直接上报主会话——真机上“要出门，朋友在等”曾被当成闲聊在本地吞掉，这一步保证不再发生。
+# 误报的代价只是一次多余的上报，漏报则是主会话对用户的情况一无所知，所以宁可多报。
+STATE_MARK = re.compile(
+    r"出门|外出|要走了|该走了|先走了|我走了|回家|到家了"  # 出门 / 回家
+    r"|睡觉|去睡|睡了|困了|晚安|午睡|起床|醒了"  # 睡眠
+    r"|去吃饭|吃饭去|吃饭了|没吃饭|还没吃"  # 吃饭：“吃了吗”这类问候不在其中
+    r"|不舒服|生病|发烧|感冒|头疼|头痛|头晕|肚子疼|肚子痛|难受"  # 身体不适
+    r"|约好|约了|面试|开会|上班|上课|考试|赶时间|来不及|等我|等人|在等"  # 重要约定 / 有人在等
+    r"|好烦|烦死|崩溃|委屈|难过|伤心|焦虑|紧张|生气了|气死|累死|好累|太累|不开心|好开心|太开心|开心死|害怕|吓死"  # 情绪明显波动
+    r"|going out|heading out|going to (?:sleep|bed)|got home|heading home|not feeling well|feeling sick"
+    r"|appointment|waiting for me|good ?night",
+    re.IGNORECASE)
+# 周期同步摘要里每个话题保留的字符数。摘要由 daemon 生成，条数由 daemon 的同步阈值决定；
+# 阈值默认 5 时整条 intent 仍在 spool 的 300 字符上限之内。
+SYNC_TOPIC_CHARS = 30
 
 # 反射层的系统提示（十香人设）：用日文作答并附中文、1-2 句短句、只输出一个 JSON 对象。
 PERSONA = (
@@ -280,17 +305,52 @@ def canned_reply(event: dict[str, Any]) -> dict[str, Any]:
             "style": "Happy"}
 
 
+def is_state_change(text: Any) -> bool:
+    """Whether a line the listener said tells of a change of state, plan or mood.
+
+    中文：用户的话是否在讲自己的状态、行程或情绪变动（出门、回家、睡觉、吃饭、身体不适、
+    重要约定、情绪明显波动）。只看关键词，不看上下文：宁多报，不漏报。
+    """
+    return bool(STATE_MARK.search(str(text or "")))
+
+
+def sync_notice(turns: list[str]) -> dict[str, Any]:
+    """The periodic FYI for the main session: what the last locally answered turns were about.
+
+    It is shaped like any other report (``intent`` / ``context`` / ``cue``) and says in its first
+    words that nobody has to answer it: these turns were already answered on the channel. The
+    topics are the listener's own lines, shortened, so the main session stays current at no cost
+    beyond the one wake.
+
+    中文：连续若干轮由反射层本地应答后发给主会话的“仅供知晓”通知，字段与普通上报一致。
+    intent 开头即写明无需回复，后面附上用户这几轮说过的话（每条截短），让主会话零成本地
+    知道频道上刚聊了什么；各字段都控制在 spool 的字段上限之内。
+    """
+    topics = [topic for topic in (_clean(turn, SYNC_TOPIC_CHARS) for turn in turns) if topic]
+    said = " | ".join(topics)
+    return {
+        "intent": _clean(f"Sync only, no reply needed: the watcher answered the last {len(topics)} listener "
+                        f"turns locally (filler, noise or a bare check-in). What was said: {said}", 300),
+        "context": "FYI only: these turns are already answered on the channel. Stay quiet unless something "
+                   "here needs your memory or tools (a plan, a promise, a change of state or a strong feeling).",
+        "cue": "",
+    }
+
+
 def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
            *, complete: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Route one event.
 
     Returns ``{"route": "reflex", "reply": {...}}`` (the channel answers it itself) or
     ``{"route": "escalate", "intent": ..., "context": ..., "cue": ...}`` (the main session
-    answers it). An event from the user is never answered on a failed call: it escalates.
+    answers it). A line from the user stays here only when it carries no content; one that
+    reports a change of state escalates without a reflex call, and an event from the user is
+    never answered on a failed call: it escalates.
 
     中文：路由单个事件。返回 ``{"route": "reflex", "reply": {...}}``（频道自己应答）或
     ``{"route": "escalate", "intent", "context", "cue"}``（交给主会话）。
-    用户说过的话在调用失败时绝不会被当作“已应答”，一律上报主会话。
+    用户的话语只有毫无内容（语气词、杂音、单纯的“在吗”）时才留在本地；讲状态、行程、
+    情绪变动的不调小模型直接上报；调用失败时用户说过的话绝不会被当作“已应答”，一律上报。
     """
     recent = list(recent or [])
     call: Callable[..., dict[str, Any]] = complete_json if complete is None else complete
@@ -319,14 +379,25 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
     if source not in ("user", "chat"):
         return {"route": "escalate", "intent": f"{source or 'system'} event: {_clean(event.get('text'), 200)}",
                 "context": "", "cue": ""}
+    # 状态、行程、情绪的变动直接上报，不交给小模型判定，更不会被当成寒暄在本地应答。
+    if is_state_change(event.get("text")):
+        return {"route": "escalate",
+                "intent": f"Listener said: {_clean(event.get('text'), 200)} (a change of state, plan or mood)",
+                "context": "Routed here without a reflex call: the line sounds like a change in the "
+                           "listener's state, plans or mood.", "cue": ""}
+    # 默认上报：只有毫无内容的话（语气词、杂音、单纯的“在吗”）才由反射层自己应答。
     instruction = (
-        "Decide: is this something you can answer at once with no memory of earlier conversations, "
-        "no tools and no facts you would have to look up (a greeting, small talk, a remark about "
-        "being patted or spoken to)? If so " + ANSWER_SCHEMA + " Otherwise reply as "
-        '{"act": "escalate", "intent": "<one line: what the listener wants>", '
+        "Decide whether this line carries any content. Answer it yourself ONLY when it means nothing: "
+        "a filler (嗯, 哦, 哈哈, a lone interjection), noise or a misfire of the microphone (stray "
+        "syllables, a broken fragment), or a bare channel check with nothing else (在吗, 喂喂, hello?). "
+        "Anything the listener is actually telling you escalates, however casual it sounds: a statement, "
+        "a question, a story, a request, a feeling or a plan, first of all a change of state or schedule "
+        "(leaving or coming home, sleep, a meal, feeling unwell, an appointment, someone waiting) or a "
+        "shift of mood. If it escalates, reply as "
+        '{"act": "escalate", "intent": "<one line: what the listener wants or is telling>", '
         '"context": "<one or two lines: the mood and what was just said>", '
         '"cue": "<optional: expression, gesture, gaze or camera the answer should start with, else empty>"}. '
-        "When in doubt, escalate."
+        "If you answer it yourself, reply as " + ANSWER_SCHEMA + " When in doubt, escalate."
     )
     try:
         answer = _request(instruction, event, recent, call)

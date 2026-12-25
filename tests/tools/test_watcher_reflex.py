@@ -85,6 +85,39 @@ def test_user_event_is_never_answered_on_a_failed_call():
         assert "帮我查一下明天的天气" in json.dumps(choice, ensure_ascii=False), "what was said is not lost"
 
 
+@pytest.mark.parametrize("text", [
+    "我要出门了，朋友在等", "到家了", "先睡了，晚安", "我去吃饭了", "有点不舒服", "明天有个面试", "今天真的好烦",
+    "Going out now, someone is waiting for me",
+])
+def test_a_change_of_state_plan_or_mood_is_reported_without_a_reflex_call(text):
+    calls = _Calls({"ja": "ふふん、そうか", "zh": "哼哼，是吗", "expr": "にこ"})
+    choice = reflex.decide(_event("user", text), [], complete=calls)
+    assert choice["route"] == "escalate" and calls.requests == [], (
+        "leaving, coming home, sleep, a meal, feeling unwell, an appointment or a mood never stays on the channel")
+    assert text in choice["intent"], "the main session gets the line itself, not a paraphrase of it"
+
+
+@pytest.mark.parametrize("text", ["早上好", "吃了吗", "在吗", "哈哈哈", "喂喂"])
+def test_plain_greetings_are_not_mistaken_for_a_change_of_state(text):
+    assert reflex.is_state_change(text) is False
+
+
+def test_the_filter_is_told_to_keep_only_lines_that_mean_nothing():
+    calls = _Calls({"ja": "むう", "zh": "唔", "expr": "通常"})
+    reflex.decide(_event("user", "今天写的那个函数总算跑通了"), [], complete=calls)
+    sent = calls.requests[0][-1]["content"]
+    assert "ONLY when it means nothing" in sent and "When in doubt, escalate" in sent
+    assert "however casual it sounds" in sent, "a statement, question, feeling or plan goes to the main session"
+
+
+def test_sync_notice_is_one_line_of_what_was_said_and_needs_no_answer():
+    notice = reflex.sync_notice(["嗯", "喂喂", "在吗", "哈哈", " " * 3, "x" * 80])
+    assert notice["cue"] == "" and notice["intent"].startswith("Sync only, no reply needed")
+    assert "5 listener turns" in notice["intent"], "an empty line is not a turn"
+    assert "在吗" in notice["intent"] and len(notice["intent"]) <= 300 and len(notice["context"]) <= 300
+    assert "\n" not in notice["intent"] + notice["context"]
+
+
 def test_system_and_chat_events_without_a_model_answer():
     calls = _Calls(error=reflex.ReflexError("HTTP 500"))
     assert reflex.decide(_event("system", "[系统急停] Ctrl+Shift+Backspace"), [], complete=calls)["route"] == "escalate"
