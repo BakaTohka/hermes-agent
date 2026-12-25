@@ -267,7 +267,9 @@ def test_group_chatter_between_other_members_is_ignored():
     assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
     assert len(calls.requests) == 1
     sent = calls.requests[0][-1]["content"]
-    assert "哈哈哈哈" in sent and "小明" in sent and "never write anything for the group" in sent
+    assert "哈哈哈哈" in sent and "小明" in sent and "绝不替十香在群里发言" in sent
+    assert "特别注意" not in sent, "十香没有刚发言时，不提“她发起了对话”的规则"
+    assert "简体中文" in sent, "上报的 intent 和 context 被要求用简体中文"
 
 
 def test_a_group_message_worth_attention_escalates_with_the_speaker_and_the_raw_line():
@@ -301,6 +303,63 @@ def test_a_chat_event_from_another_channel_keeps_the_usual_routing():
     calls = _Calls({"ja": "おや？", "zh": "哦呀？", "expr": "にこ"})
     choice = reflex.decide({"source": "chat", "text": "嗯", "priority": 100, "meta": {}}, [], complete=calls)
     assert choice["route"] == "reflex", "the QQ rule is keyed on the channel marker, not on the source name"
+
+
+# ── a conversation Tohka herself started: replies to her go up, off-topic chatter still does not ──
+def _write_last_sent(path, records: dict) -> None:
+    path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_group_message_carries_tohkas_own_recent_line_inside_the_fifteen_minute_window(tmp_path, monkeypatch):
+    # 十香 2 分钟前在群里发过言：同一群的消息带上 recent_self_msg；别的群、超过 15 分钟、文件损坏都不带。
+    path = tmp_path / "last_sent.json"
+    monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
+    now = 1_800_000_000.0
+    _write_last_sent(path, {str(_GROUP): {"ts": now - 150, "text": "还没睡，有人在吗"}, "99": {"ts": now - 5, "text": "x"}})
+    meta = qq.normalize_event(_group_frame("在的在的", user=8), _BOT, {_GROUP}, now=now)["meta"]
+    assert meta["recent_self_msg"] == {"text": "还没睡，有人在吗", "minutes_ago": 2}
+    assert "recent_self_msg" not in qq.normalize_event(_group_frame("在的", group=_OTHER_GROUP), _BOT, {_OTHER_GROUP}, now=now)["meta"]
+    assert "recent_self_msg" not in qq.normalize_event(_group_frame("在的"), _BOT, {_GROUP}, now=now + qq.SELF_ACTIVE_WINDOW_S)["meta"]
+    assert "recent_self_msg" in qq.normalize_event(_group_frame("在的"), _BOT, {_GROUP}, now=now - 60 + 1)["meta"], "a small clock skew counts as just sent"
+    for broken in (None, "{not json", json.dumps([1, 2]), json.dumps({str(_GROUP): "oops"}), json.dumps({str(_GROUP): {"ts": "x"}})):
+        if broken is None:
+            path.unlink()
+        else:
+            path.write_text(broken, encoding="utf-8")
+        event = qq.normalize_event(_group_frame("在的"), _BOT, {_GROUP}, now=now)
+        assert event is not None and "recent_self_msg" not in event["meta"], "a broken record never costs a group message"
+
+
+def test_a_reply_to_tohkas_own_recent_line_is_escalated_as_a_reply_to_her():
+    # 十香刚发起的对话里，群友的接话上报：提示词写明她刚说过什么、要求接话一律上报，并要求 intent / context 用简体中文。
+    calls = _Calls({"act": "escalate", "intent": "回应十香刚才的招呼，说自己还没睡", "context": "十香刚在群里问了有没有人", "cue": ""})
+    event = _group_event("还没睡，在的", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
+    choice = reflex.decide(event, [], complete=calls)
+    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明：回应十香刚才的招呼，说自己还没睡"
+    sent = calls.requests[0][-1]["content"]
+    assert "「还没睡，有人在吗」" in sent and "大约 3 分钟" in sent, "the model is told what Tohka said and when"
+    assert "都必须上报" in sent and "简体中文" in sent
+    # 小模型调用失败时也照常上报，并在 context 里点明这句话多半是在回应十香。
+    fallback = reflex.decide(event, [], complete=_Calls(error=reflex.ReflexError("HTTP 500")))
+    assert fallback["route"] == "escalate" and "还没睡，有人在吗" in fallback["context"]
+
+
+def test_without_a_recent_line_or_once_the_topic_moved_on_the_usual_decision_stands():
+    # 平时：没带 recent_self_msg，提示词里没有“接话一律上报”的规则，小模型答 ignore 就忽略。
+    calls = _Calls({"act": "ignore"})
+    assert reflex.decide(_group_event("哈哈哈哈"), [], complete=calls) == {"route": "ignore"}
+    assert "特别注意" not in calls.requests[0][-1]["content"]
+    # 十香刚发过言，但小模型判定话题已明显偏离：它的 ignore 仍然生效。
+    drifted = _group_event("今晚开黑吗", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 0})
+    assert reflex.decide(drifted, [], complete=_Calls({"act": "ignore"})) == {"route": "ignore"}
+    # 不足一分钟写成“不到 1 分钟前”；标记内容为空时按平时规则。
+    sent = _Calls({"act": "ignore"})
+    reflex.decide(drifted, [], complete=sent)
+    assert "不到 1 分钟" in sent.requests[0][-1]["content"]
+    empty = _group_event("x", recent_self_msg={"text": "", "minutes_ago": 1})
+    calls = _Calls({"act": "ignore"})
+    reflex.decide(empty, [], complete=calls)
+    assert "特别注意" not in calls.requests[0][-1]["content"]
 
 
 # ── the daemon ─────────────────────────────────────────────────────────────────

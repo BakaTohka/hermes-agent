@@ -11,7 +11,9 @@ bot's own messages — is dropped at the door. An event is ``{"source": "chat", 
 with ``meta.channel == "qq_group"`` plus ``group_id`` / ``user_id`` / ``sender_name`` /
 ``message_id`` / ``mentions_bot``; ``reflex.decide`` reads that channel marker and lets a group
 message end only two ways: ignored (ordinary chatter between other members) or escalated to
-the main session with the speaker's name.
+the main session with the speaker's name. When Tohka herself posted in the group within
+``SELF_ACTIVE_WINDOW_S`` (``scripts/qq_send.py`` notes it in ``last_sent.json``), the event also
+carries ``meta.recent_self_msg``, so a member's reply to her is escalated instead of dropped as chatter.
 
 This adapter never speaks. It has no code that sends a group message: ``present`` is a silent
 no-op, so whatever the reflex layer answers, nothing reaches the QQ group from here. Whether
@@ -27,6 +29,8 @@ and what Tohka says in the group is the main session's decision alone.
   ``channel="qq_group"`` 以及 group_id / user_id / sender_name / message_id / mentions_bot。
   ``reflex.decide`` 按 channel 识别群聊，只允许两种结果：忽略（群友之间的闲聊）或上报主会话
   （附发送者名字）。
+- 十香 15 分钟内刚在这个群主动发过言时（``scripts/qq_send.py`` 记在 ``watchers/qq/last_sent.json``），
+  meta 里再带 ``recent_self_msg``（那句话和距今几分钟），反射层据此把群友的接话上报而不是忽略。
 - 本适配器绝不发言：没有任何向 QQ 群发送消息的代码，``present`` 是静默 no-op。反射层即使给出
   应答，也不会经这里发进群；发不发、发什么，完全由主会话决定。
 - 连接后先调用一次只读的 ``get_login_info``：既确认鉴权通过，也拿到机器人自己的账号号
@@ -39,6 +43,8 @@ import asyncio
 import json
 import os
 import re
+import time
+from pathlib import Path
 from typing import Any
 
 # 有适配器了：watcher(kind="qq") 可以启动。
@@ -49,6 +55,11 @@ CHANNEL = "qq_group"
 URL_ENV = "QQ_ONEBOT_URL"
 TOKEN_ENV = "QQ_ONEBOT_TOKEN"
 GROUPS_ENV = "QQ_ALLOWED_GROUPS"
+
+# 十香最近主动发到各个群的那句话（scripts/qq_send.py 发送成功时写入，格式 {群号: {"ts", "text"}}）。
+# 发送后这么久之内，同一个群里的发言都按“可能是在回应十香”来判定。
+LAST_SENT_PATH = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "watchers" / "qq" / "last_sent.json"
+SELF_ACTIVE_WINDOW_S = 15 * 60
 
 # 断线重连退避序列（秒）/ 鉴权被拒后的重试间隔 / 握手（get_login_info 应答）超时 / 事件文本上限。
 BACKOFF_S = (1, 2, 5, 10, 30)
@@ -144,7 +155,31 @@ def simple_text(message: Any, self_id: int = 0) -> tuple[str, bool]:
     return text[:TEXT_LIMIT], mentions
 
 
-def normalize_event(frame: Any, self_id: int, allowed: set[int]) -> dict[str, Any] | None:
+def recent_self_message(group_id: int, now: float | None = None, path: Path | None = None) -> dict[str, Any] | None:
+    """What Tohka herself just posted in this group, if it was within ``SELF_ACTIVE_WINDOW_S``:
+    ``{"text", "minutes_ago"}``, else None.
+
+    中文：十香在最近 15 分钟内主动在这个群发过言时，返回那句话（已截断）和距今的整分钟数；
+    没记录、记录过期、文件损坏或读不到，都返回 None——读不到就按“十香没刚发言”的平常规则判定，
+    绝不因为一个辅助文件而丢掉群消息。时间戳略超前于当前时间（时钟误差）按“刚发出”处理。
+    """
+    now = time.time() if now is None else now
+    try:
+        data = json.loads((path or LAST_SENT_PATH).read_text(encoding="utf-8"))
+        record = data.get(str(group_id)) if isinstance(data, dict) else None
+        if not isinstance(record, dict):
+            return None
+        ts = float(record.get("ts"))
+        text = str(record.get("text") or "")
+    except (OSError, ValueError, TypeError):
+        return None
+    elapsed = now - ts
+    if not -60.0 <= elapsed < SELF_ACTIVE_WINDOW_S or not text:
+        return None
+    return {"text": text[:120], "minutes_ago": max(0, int(elapsed // 60))}
+
+
+def normalize_event(frame: Any, self_id: int, allowed: set[int], *, now: float | None = None) -> dict[str, Any] | None:
     """One OneBot frame as an event for the daemon, or None when the channel must stay silent about
     it: not a group message, a group outside the whitelist, the bot's own message, or nothing
     readable in it.
@@ -152,6 +187,8 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int]) -> dict[str, An
     中文：把一帧 OneBot 数据转成 daemon 期望的事件字典；以下情况返回 None（静默忽略）：
     不是群消息（含心跳等 meta_event、私聊）、群不在白名单、机器人自己发的消息、没有可读文本。
     发送者昵称取群名片（card），没有则取昵称，再没有就用 QQ 号。
+    十香 15 分钟内在这个群主动发过言时，meta 里多一个 ``recent_self_msg``（那句话和距今几分钟），
+    reflex 据此把群友的接话上报而不是忽略；没有时 meta 保持原样。
     """
     if not isinstance(frame, dict) or frame.get("post_type") != "message" or frame.get("message_type") != "group":
         return None
@@ -170,13 +207,12 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int]) -> dict[str, An
         return None
     sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
     name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
-    return {
-        "source": "chat",
-        "text": text,
-        "priority": 100,
-        "meta": {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
-                 "message_id": frame.get("message_id"), "mentions_bot": mentions},
-    }
+    meta: dict[str, Any] = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
+                            "message_id": frame.get("message_id"), "mentions_bot": mentions}
+    recent_self = recent_self_message(group_id, now)
+    if recent_self is not None:
+        meta["recent_self_msg"] = recent_self
+    return {"source": "chat", "text": text, "priority": 100, "meta": meta}
 
 
 def _json_frame(raw: Any) -> dict[str, Any] | None:

@@ -18,7 +18,8 @@ profile's ``delegation`` route, resolved through Hermes' own resolver and held i
 调用失败时，事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
 
 QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允许“忽略”或“上报”两种结果，反射层绝不在群里
-发言——群友之间的闲聊静默忽略，@ 十香或与十香 / Koishi 有关的上报主会话并附上发送者名字。
+发言——群友之间的闲聊静默忽略，@ 十香、与十香 / Koishi 有关、或十香 15 分钟内刚在群里发过言（事件的
+``meta.recent_self_msg``）之后群友的接话，上报主会话并附上发送者名字。判定指令和上报文案都用简体中文。
 
 【中文说明】
 职责：watcher 的反射层——每个事件至多一次无状态的小模型调用，也可能完全不调用。
@@ -328,20 +329,50 @@ def is_state_change(text: Any) -> bool:
 # QQ 群聊的频道标记（tools/watchers/qq.py 把它写在事件的 meta.channel 里）。
 QQ_CHANNEL = "qq_group"
 
-# QQ 群消息的判定指令：只允许“忽略”或“上报”两种应答，不提供任何由反射层作答的格式——
-# 提示词里不出现台词格式，小模型就没有可照抄的作答模板；即使它仍给出应答，_decide_group_chat 也只会当成上报。
-GROUP_INSTRUCTION = (
-    "This line was posted in a QQ group chat Tohka is a member of. Nobody here is Koishi unless the line says so: "
-    "the members are other people, and Tohka is reading the group quietly. Decide whether the line is worth the "
-    "main session's attention: it addresses Tohka or names her, replies to something she said, asks something the "
-    "group expects an answer to, mentions Koishi, or tells of something Koishi would want to know (a plan involving "
-    "him, someone asking about him, a message meant for him). Ordinary chatter between other members that has "
-    "nothing to do with Tohka or Koishi is not worth it: a greeting between them, a meme, a reaction, small talk. "
-    "You never write anything for the group yourself. Answer as {\"act\": \"ignore\"} for chatter, or as "
-    "{\"act\": \"escalate\", \"intent\": \"<one line, in Simplified Chinese (简体中文): what this member is saying "
-    "or asking, and why it concerns Tohka or Koishi>\", \"context\": \"<one or two lines, in Simplified Chinese "
-    "(简体中文): who is speaking and what the group is talking about around it>\", \"cue\": \"\"}. When in doubt, escalate."
+# QQ 群消息的判定指令，用简体中文写（群里的话和小模型上报用的都是中文）。只允许“忽略”或“上报”两种应答，
+# 不提供任何由反射层作答的格式——提示词里不出现台词格式，小模型就没有可照抄的作答模板；即使它仍给出应答，
+# _decide_group_chat 也只会当成上报。
+# GROUP_RULES 是平时的规则；十香刚在群里发过言时，中间再插入 GROUP_ACTIVE_RULE（见 group_instruction）。
+GROUP_RULES = (
+    "这条消息来自十香所在的一个 QQ 群。群里的成员都不是 Koishi（除非消息里明确说到）：发言的是其他群友，"
+    "十香正安静地看着群聊。请判断这条消息值不值得告诉主会话。\n"
+    "应当上报（escalate）：有人 @ 十香或提到她；有人提到 Koishi；有人问了一句期待得到回答的话；"
+    "说了 Koishi 会想知道的事（涉及他的安排、有人问起他、有话想带给他）；或者话题有意思、适合十香插一句话。\n"
+    "可以忽略（ignore）：群友之间与十香、Koishi 都无关的闲聊——互相打招呼、梗图、刷屏、只回表情、随口闲谈。\n"
 )
+# 十香刚在群里主动发过言时追加的规则：这段时间里的发言默认是对她的回应，宁可多报。
+GROUP_ACTIVE_RULE = (
+    "特别注意：十香自己{minutes}前刚在这个群里发过言：「{text}」。是十香发起了这段对话，她正在等群友的回应。"
+    "因此只要这条消息和她刚才那句话有关——回复她、接她的话茬、向她反问、顺着那个话题讨论，"
+    "哪怕只是一句寒暄或一个表情式的回应——都必须上报（escalate），并在 intent 里写明它是在回应十香刚才那句话。"
+    "只有话题已经明显偏离、变成群友之间与十香那句发言无关的闲聊时，才可以忽略（ignore）。"
+)
+GROUP_ANSWER_FORMAT = (
+    "你绝不替十香在群里发言。忽略时回答 {\"act\": \"ignore\"}；上报时回答 "
+    "{\"act\": \"escalate\", \"intent\": \"<一行，简体中文：这位群友在说什么或问什么，以及为什么与十香或 Koishi 有关>\", "
+    "\"context\": \"<一到两行，简体中文：谁在发言、群里前后在聊什么>\", \"cue\": \"\"}。"
+    "intent 和 context 一律用简体中文。拿不准时一律上报。"
+)
+
+
+def group_instruction(meta: dict[str, Any]) -> str:
+    """The decision instruction for one group message: the everyday rules, plus the rule for a
+    conversation Tohka herself started when ``meta.recent_self_msg`` is present.
+
+    中文：组装 QQ 群消息的判定指令。十香 15 分钟内刚在这个群发过言（``recent_self_msg``，由 qq.py 写入
+    事件 meta）时，在平时规则之后插入“这段时间的回应一律上报”的规则；没有这个标记时就只有平时的规则。
+    分钟数不足 1 时写成“不到 1 分钟前”，免得出现“0 分钟前”。
+    """
+    recent_self = meta.get("recent_self_msg")
+    text = _clean(recent_self.get("text"), 120) if isinstance(recent_self, dict) else ""
+    if not text:
+        return GROUP_RULES + GROUP_ANSWER_FORMAT
+    try:
+        minutes = int(recent_self.get("minutes_ago") or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    when = "不到 1 分钟" if minutes < 1 else f"大约 {minutes} 分钟"
+    return GROUP_RULES + GROUP_ACTIVE_RULE.format(minutes=when, text=text) + GROUP_ANSWER_FORMAT
 
 
 def is_group_chat(event: dict[str, Any]) -> bool:
@@ -363,6 +394,8 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     中文：QQ 群消息只有两种结局——“忽略”（群友之间的闲聊，daemon 静默丢弃）或“上报”（带发送者名字
     交给主会话），绝不返回 reflex 应答。要点：
     - 被 @ 的一定上报，且不调小模型；
+    - 十香 15 分钟内刚在群里发过言时（``meta.recent_self_msg``），提示词要求群友的回复、接茬一律上报
+      （见 group_instruction）；是否已跑题由小模型判断，它答“ignore”才忽略；
     - 小模型答“ignore”才忽略；答“escalate”则把发送者名字写进 intent 上报；
     - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息。
     """
@@ -374,7 +407,7 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
                 "context": "群里有人点名找十香，是否在群里回复由你决定；watcher 自己不会发言。", "cue": ""}
     answer: Any = None
     try:
-        answer = _request(f"The speaker's nickname in the group is {sender}.\n" + GROUP_INSTRUCTION, event, recent, call)
+        answer = _request(f"发言的群友昵称：{sender}。\n" + group_instruction(meta), event, recent, call)
     except ReflexError:
         pass
     if not isinstance(answer, dict):  # a failed call or an unreadable answer: the line goes up as it was said
@@ -384,8 +417,14 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     if _clean(answer.get("intent"), 300):
         return {"route": "escalate", "intent": f"QQ群 {sender}：{_clean(answer.get('intent'), 300)}",
                 "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120)}
-    return {"route": "escalate", "intent": f"QQ群 {sender} 说：{text}",
-            "context": "这条群消息未经小模型判定，原样上报。", "cue": ""}
+    # 未经小模型总结的兜底：十香刚发过言时顺带说明这一点，主会话才知道这句话多半是在回应她。
+    recent_self = meta.get("recent_self_msg")
+    if isinstance(recent_self, dict) and _clean(recent_self.get("text"), 120):
+        context = (f"这条群消息未经小模型判定，原样上报；十香刚才在群里发过："
+                   f"「{_clean(recent_self.get('text'), 120)}」，这句话多半是在回应十香。")
+    else:
+        context = "这条群消息未经小模型判定，原样上报。"
+    return {"route": "escalate", "intent": f"QQ群 {sender} 说：{text}", "context": context, "cue": ""}
 
 
 def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
