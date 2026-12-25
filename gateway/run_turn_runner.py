@@ -44,19 +44,33 @@ _PENDING_PROACTIVE_DM_SUFFIX = "telegram:dm:5901703548"
 _PENDING_INJECT_TTL_SECS = 24 * 3600.0
 
 
+def _proactive_when(sent_at: float, age_secs: float) -> str:
+    """主动消息的发送时间，给模型看时用相对时间（刚刚 / N分钟前 / N小时前）；超出一天的写具体时刻。"""
+    if age_secs < 60:
+        return "刚刚"
+    if age_secs < 3600:
+        return f"{int(age_secs // 60)}分钟前"
+    if age_secs <= _PENDING_INJECT_TTL_SECS:
+        return f"{int(age_secs // 3600)}小时前"
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(sent_at, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+
+
 def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
     """Drain ~/.hermes/active-message/pending_inject.json into this user turn (Koishi DM only).
 
     Consume-and-clear BEFORE the turn runs, one-shot like _prepend_pending_note: a turn that
-    dies mid-run must not re-attach the same batch."""
+    dies mid-run must not re-attach the same batch.
+
+    返回一段简洁的说明（每条主动消息一行，带相对时间），由调用方与情绪余韵一起包进
+    ``<memory_context>``；没有可附带的消息时返回 None。
+    """
     if not session_key or not session_key.endswith(_PENDING_PROACTIVE_DM_SUFFIX):
         return None
     try:
         import json
         import os
         import time as _t
-        from datetime import datetime, timezone, timedelta
-        shanghai_tz = timezone(timedelta(hours=8))
         home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
         path = os.path.join(str(home), "active-message", "pending_inject.json")
         if not os.path.exists(path):
@@ -75,12 +89,13 @@ def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
             if not text:
                 continue
             try:
-                age = now - float(it.get("at") or now)
+                sent_at = float(it.get("at") or now)
             except (TypeError, ValueError):
-                age = 0.0
+                sent_at = now
+            age = now - sent_at
             if age > _PENDING_INJECT_TTL_SECS:  # 过期的主动消息绝不补投
                 continue
-            lines.append("[" + datetime.fromtimestamp(float(it.get("at") or now), shanghai_tz).strftime("%Y-%m-%d %H:%M") + "] [十香发送] " + text)
+            lines.append(f"- {_proactive_when(sent_at, age)}：{text}")
         # consume-and-clear first (atomic); a crash mid-turn must not re-attach
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -90,10 +105,8 @@ def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
             return None
         logger.info("pending inject: attaching %d proactive message(s) to the user turn for %s",
                     len(lines), session_key)
-        return ("[十香(assistant)此前主动发送给 Koishi 的消息 / proactive-message] 以下内容均由你（十香）在用户离线期间发送并已送达。"
-                "通过定时任务主动发给用户的消息，均已送达 Telegram、用户已经看到。"
-                "请当作你已经说过的话：不要重复发送，结合用户此刻的这条回复自然衔接。\n\n"
-                + "\n\n".join(lines))
+        return ("你（十香）之前主动发给 Koishi 的下面这些消息，他都已经看到了。"
+                "当作已经说过的话，不要重复发送，自然接着聊就好。\n" + "\n".join(lines))
     except Exception:
         logger.warning("pending inject: consume failed", exc_info=True)
         return None
@@ -102,22 +115,38 @@ def _consume_pending_proactive(session_key: Optional[str]) -> Optional[str]:
 
 # living-memory-inject: start
 # 情绪余韵与每日记忆快照按「变化频率」放在两个不同的位置，两者都不改写历史消息：
-# - 余韵（随时会变）：只拼进「当轮」发给模型的消息，与主动消息附加块同一位置，随该条消息一起落盘；
-#   随消息原样落盘是刻意的——发送的内容与记录的内容一致，上一轮的整段往来才能继续命中前缀缓存。
+# - 余韵（随时会变）：只在文本变化时拼进「当轮」发给模型的消息，与主动消息附加块同一位置，随该条消息
+#   一起落盘；随消息原样落盘是刻意的——发送的内容与记录的内容一致，上一轮的整段往来才能继续命中前缀缓存。
 # - 快照（一天只变一次）：追加在系统提示词的最末尾（_combined_ephemeral_prompt），当天逐字节不变，
 #   既不占会话记录，也不会每轮让缓存失效。
 # 任何读取异常都静默降级为「不注入」，绝不能影响正常聊天。
-def _living_memory_part(part: str) -> str:
-    """取 living memory 注入内容的一部分：``"mood_line"`` 或 ``"snapshot_suffix"``；出错返回空串。"""
+def _living_memory_call(part: str, *args) -> str:
+    """调用 ``tools.living_memory.inject`` 里的函数；模块导入或执行出错时返回空串，聊天照常进行。"""
     try:
         from tools.living_memory import inject as _lm_inject
-        block = getattr(_lm_inject, part)()
+        block = getattr(_lm_inject, part)(*args)
         if block:
             logger.debug("living memory: %s attached (%d chars)", part, len(block))
         return block
     except Exception:
         logger.debug("living memory: %s skipped", part, exc_info=True)
         return ""
+
+
+def _living_memory_part(part: str) -> str:
+    """取 living memory 注入内容的一部分：``"mood_line"`` 或 ``"snapshot_suffix"``；出错返回空串。"""
+    return _living_memory_call(part)
+
+
+def _wrap_turn_message(message: str, *memory_parts: Optional[str]) -> str:
+    """把当轮的动态上下文（主动消息历史、情绪余韵）与用户原话包进严格 XML。
+
+    包裹失败时退回「动态上下文 + 空行 + 用户原话」的简单拼接：格式可以降级，内容不能丢。
+    """
+    wrapped = _living_memory_call("wrap_turn_message", message, *memory_parts)
+    if wrapped:
+        return wrapped
+    return "\n\n".join(p for p in (*memory_parts, message) if p)
 # living-memory-inject: end
 
 
@@ -1164,15 +1193,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             persist_override = clean_text
             ctx.message = api_text
         self._prepend_pending_note("_pending_model_notes")
-        # living-memory-inject：情绪余韵一行，只附加在当轮消息上（空消息不注入，免得模型只收到余韵
-        # 而没有可回应的用户消息）。它随这条用户消息原样落盘：发送内容与记录内容一致，缓存才不会被打破。
-        mood_line = _living_memory_part("mood_line")
-        if mood_line and isinstance(ctx.message, str) and ctx.message.strip():
-            ctx.message = mood_line + "\n\n" + ctx.message
+        # living-memory-inject：情绪余韵只附加在当轮消息上，且只在文本与本会话上次注入的不同时才附带
+        # （空消息也不注入，免得模型只收到余韵而没有可回应的用户消息）。
+        ctx = self._ctx
+        _mood = ""
+        if isinstance(ctx.message, str) and ctx.message.strip():
+            _mood = _living_memory_call("changed_mood_line", ctx.session_key)
         # Approach 1: 主动消息走会话外 pending 文件，附加到这条新用户消息的 content
         proactive_block = _consume_pending_proactive(ctx.session_key)
-        if proactive_block and isinstance(ctx.message, str):
-            ctx.message = proactive_block + "\n\n" + (ctx.message or "")
+        # 本轮确有动态上下文时，与用户原话一起包进严格 XML（<memory_context> + <user_message>）；
+        # 没有任何注入时用户原话保持不动。包裹后的整段消息原样落盘，历史前缀与发送的字节一致。
+        if (_mood or proactive_block) and isinstance(ctx.message, str):
+            ctx.message = _wrap_turn_message(ctx.message, proactive_block, _mood)
+            if _mood:  # 余韵确实随这条消息发出去了，才记账，之后的轮次不再重复附带
+                _living_memory_call("mark_mood_injected", ctx.session_key, _mood)
 
         # Auto-continue: history ending with a tool result means the previous turn was cut off
         # (restart, crash, SIGTERM). Session-level resume_pending (drain-timeout shutdown) uses
