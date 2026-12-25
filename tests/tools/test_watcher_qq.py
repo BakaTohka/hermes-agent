@@ -452,19 +452,21 @@ def test_group_chatter_between_other_members_is_ignored():
     assert "哈哈哈哈" in sent and "小明" in sent and "绝不替十香在群里发言" in sent
     assert "特别注意" not in sent, "十香没有刚发言时，不提“她发起了对话”的规则"
     assert "简体中文" in sent, "上报的 intent 和 context 被要求用简体中文"
+    assert "C1all0" in sent and "Koishi" in sent, "群友在找 Koishi 或跟他说话时也要上报，好让十香搭话"
 
 
 def test_a_group_message_worth_attention_escalates_with_the_speaker_and_the_raw_line():
     calls = _Calls({"act": "escalate", "intent": "有人问十香今晚播不播", "context": "群里在聊直播", "cue": ""})
     choice = reflex.decide(_group_event("十香今晚播吗"), [], complete=calls)
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明：有人问十香今晚播不播"
+    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001]：有人问十香今晚播不播"
     assert choice["context"] == "群里在聊直播"
 
 
 def test_a_mention_of_the_bot_escalates_without_a_model_call():
     calls = _Calls()
     choice = reflex.decide(_group_event("@我 在吗", mentions_bot=True), [], complete=calls)
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群里 小明 @了十香：@我 在吗"
+    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001] @了十香：@我 在吗"
+    assert choice["context"] == "", "点名找十香不需要额外的套话：原话在 raw 里"
     assert calls.requests == [], "being addressed is never a question for the small model"
 
 
@@ -477,20 +479,25 @@ def test_whatever_the_model_answers_a_group_message_never_becomes_a_reflex_reply
 def test_a_failed_call_escalates_the_line_as_it_was_said():
     # 调用失败时一律上报：群里有人说话而没人处理，比多报一条更糟。
     choice = reflex.decide(_group_event("十香在吗"), [], complete=_Calls(error=reflex.ReflexError("HTTP 500")))
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明 说：十香在吗"
-    assert "未经小模型判定" in choice["context"]
+    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001] 说：十香在吗"
+    assert choice["context"] == "", "没有十香刚说过的话时不写“未经小模型判定”这类套话"
 
 
 def test_a_private_message_is_escalated_as_it_was_said_without_a_model_call():
-    # QQ 私信不经小模型：原样上报主会话，附发送者名字和原话（简体中文），绝不静默吞掉。
+    # QQ 私信不经小模型：上报只写发送者和 private:<QQ号>，原话由 daemon 附在 raw 里，不写套话。
     calls = _Calls({"act": "ignore"})
     event = {"source": "chat", "text": "十香今晚播吗", "priority": 100,
-             "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "夜斗", "message_id": 6007}}
+             "meta": {"channel": "qq_private", "user_id": 3296434703, "sender_name": "C1all0", "message_id": 6007}}
     choice = reflex.decide(event, [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "QQ私信 夜斗 说：十香今晚播吗",
-                      "context": "这是发给十香的 QQ 私信，原样上报，未经小模型判定；对方在等十香本人回复，watcher 自己不会回。",
-                      "cue": ""}
+    assert choice == {"route": "escalate", "intent": "QQ私信 C1all0 (private:3296434703)", "context": "", "cue": ""}
     assert calls.requests == [], "a direct message is never a question for the small model"
+    # 昵称与 QQ 号缺失时的兜底：不留空括号、不丢会话标识。
+    bare = reflex.decide({"source": "chat", "text": "在吗", "priority": 100,
+                          "meta": {"channel": "qq_private", "user_id": 7}}, [], complete=_Calls())
+    assert bare["intent"] == "QQ私信 7 (private:7)"
+    anonymous = reflex.decide({"source": "chat", "text": "在吗", "priority": 100,
+                               "meta": {"channel": "qq_private"}}, [], complete=_Calls())
+    assert anonymous["intent"] == "QQ私信 QQ好友"
 
 
 def test_a_chat_event_from_another_channel_keeps_the_usual_routing():
@@ -529,7 +536,7 @@ def test_a_reply_to_tohkas_own_recent_line_is_escalated_as_a_reply_to_her():
     calls = _Calls({"act": "escalate", "intent": "回应十香刚才的招呼，说自己还没睡", "context": "十香刚在群里问了有没有人", "cue": ""})
     event = _group_event("还没睡，在的", recent_self_msg={"text": "还没睡，有人在吗", "minutes_ago": 3})
     choice = reflex.decide(event, [], complete=calls)
-    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明：回应十香刚才的招呼，说自己还没睡"
+    assert choice["route"] == "escalate" and choice["intent"] == "QQ群 小明(7) [group:20001]：回应十香刚才的招呼，说自己还没睡"
     sent = calls.requests[0][-1]["content"]
     assert "「还没睡，有人在吗」" in sent and "大约 3 分钟" in sent, "the model is told what Tohka said and when"
     assert "都必须上报" in sent and "简体中文" in sent
@@ -554,6 +561,57 @@ def test_without_a_recent_line_or_once_the_topic_moved_on_the_usual_decision_sta
     calls = _Calls({"act": "ignore"})
     reflex.decide(empty, [], complete=calls)
     assert "特别注意" not in calls.requests[0][-1]["content"]
+
+
+def test_a_group_report_without_a_sender_name_or_group_id_degrades_cleanly():
+    # 缺昵称、缺群号时：发送者退到 QQ 号，群号缺了就不写方括号，intent 仍然是人能读的一行。
+    event = {"source": "chat", "text": "十香在吗", "priority": 100,
+             "meta": {"channel": "qq_group", "user_id": 7, "mentions_bot": False}}
+    choice = reflex.decide(event, [], complete=_Calls({"act": "escalate", "intent": "在找十香", "context": "", "cue": ""}))
+    assert choice["intent"] == "QQ群 7：在找十香"
+    # 昵称就是 QQ 号时（qq.py 的兜底）不重复写成 7(7)。
+    named = _group_event("在吗", sender_name="7")
+    choice = reflex.decide(named, [], complete=_Calls({"act": "escalate", "intent": "在找十香", "context": "", "cue": ""}))
+    assert choice["intent"] == "QQ群 7 [group:20001]：在找十香"
+
+
+@pytest.mark.asyncio
+async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_names(tmp_path):
+    # 两个群、一个私聊、本地 tohka 各记各的近期对话：不同会话不串台，QQ 记录带发送者名称。
+    seen: list[tuple[dict, list[dict]]] = []
+
+    def decide(event, recent):
+        seen.append((event, recent))
+        is_group = (event.get("meta") or {}).get("channel") == "qq_group"
+        return {"route": "ignore"} if is_group else {"route": "escalate", "intent": "x"}
+
+    class Adapter:
+        kind = "qq"
+
+        async def present(self, reply, *, pet=False) -> bool:
+            return True
+
+    daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=Adapter(), decide=decide)
+    other = _group_event("另一个群的话", group_id=_OTHER_GROUP, sender_name="小红", user_id=8)
+    private = {"source": "chat", "text": "私聊的话", "priority": 100,
+               "meta": {"channel": "qq_private", "user_id": 3296434703, "sender_name": "C1all0"}}
+    assert await daemon.handle(_group_event("十香在吗")) == "ignored"
+    assert await daemon.handle(other) == "ignored"
+    assert await daemon.handle(private) == "escalate"
+    assert await daemon.handle({"source": "user", "text": "本地的话"}) == "escalate"
+    assert await daemon.handle(_group_event("第二句")) == "ignored"
+    # 第二次在 20001 群里说话时，只带这个群自己的历史，并带发送者名称；另一个群、私聊、tohka 都看不到。
+    assert seen[-1][1] == [{"source": "chat", "text": "[小明] 十香在吗", "zh": "ignored"}]
+    assert set(daemon._history) == {f"qq_group:{_GROUP}", f"qq_group:{_OTHER_GROUP}",
+                                    "qq_private:3296434703", "tohka"}
+    assert daemon._history[f"qq_group:{_OTHER_GROUP}"][0]["text"] == "[小红] 另一个群的话"
+    assert daemon._history["qq_private:3296434703"][0]["text"] == "[C1all0] 私聊的话"
+    assert daemon._history["tohka"][0]["text"] == "本地的话", "本地频道没有多人对话，保持原文"
+    # 每个会话只留最近 reflex.RECENT_LINES 条。
+    for n in range(reflex.RECENT_LINES + 3):
+        await daemon.handle(_group_event(f"第{n}句"))
+    lines = daemon._history[f"qq_group:{_GROUP}"]
+    assert len(lines) == reflex.RECENT_LINES and lines[-1]["text"] == f"[小明] 第{reflex.RECENT_LINES + 2}句"
 
 
 # ── the daemon ─────────────────────────────────────────────────────────────────

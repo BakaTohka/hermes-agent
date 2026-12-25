@@ -18,6 +18,8 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 取事件（阻塞等待，零 token）-> 交给 ``reflex.decide`` 路由（至多一次无状态小模型调用）->
 反射层应答直接在频道呈现，或把需要主会话记忆的事件写一行到 ``spool``，由 gateway 唤醒主会话；
 每条上报都附上用户说出口的原文（``raw``）。本地应答过的回合只留在频道上，不攒摘要、不周期补报。
+近期对话历史按会话隔离（``qq_group:<群号>`` / ``qq_private:<QQ号>`` / ``tohka``），每个会话各留最近几条，
+QQ 的每条记录带发送者名称（``[<sender_name>] <text>``），不同群和私信之间不会串台。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
 设计边界：没有回合预算，也没有子代理停滞监控——没有事件就不调模型；单个事件处理失败只计数并跳过，
 不会让 daemon 退出。``stop`` 即来自 ``watcher_tool`` 的 SIGTERM，daemon 随后写出 ``state: stopped`` 并退出。
@@ -35,7 +37,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-# 心跳间隔（秒）/ 取事件失败后的退避（秒）/ 频道 token 所在的环境变量名（token 不走命令行参数）。
+# 历史按会话隔离时最多保留的会话数（私聊对象可能很多，常驻进程不能无限增长）/ 心跳间隔（秒）/
+# 取事件失败后的退避（秒）/ 频道 token 所在的环境变量名（token 不走命令行参数）。
+HISTORY_SESSIONS = 64
 HEARTBEAT_S = 15.0
 FAILURE_SLEEP_S = 1.0
 _TOKEN_ENV = "TOHKA_MCP_TOKEN"
@@ -84,7 +88,8 @@ class WatcherDaemon:
         self._clock = clock
         self._mono = mono
         self._stopping = asyncio.Event()
-        self._recent: list[dict[str, Any]] = []
+        # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_group:123": [...], "qq_private:7": [...]}。
+        self._history: dict[str, list[dict[str, Any]]] = {}
         self.counters = {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
         self.last_event_at: float | None = None
         self.last_error: str | None = None
@@ -94,10 +99,45 @@ class WatcherDaemon:
         """请求停止（SIGTERM / SIGINT 处理器调用）；主循环在下一次等待时立即察觉。"""
         self._stopping.set()
 
-    def _recent_push(self, entry: dict[str, Any]) -> None:
-        """向最近对话窗口追加一条，只保留最近 reflex.RECENT_LINES 条。"""
-        self._recent.append(entry)
-        del self._recent[:-self._reflex.RECENT_LINES]
+    def _session_key(self, event: dict[str, Any]) -> str:
+        """The conversation this event belongs to: ``qq_group:<id>`` / ``qq_private:<id>`` / ``tohka``.
+
+        中文：事件所属的会话键。QQ 群聊按群号、私信按对方 QQ 号各自成一条会话，其余（本地语音、
+        宠物、闲置等）都归到 ``tohka``。缺群号 / QQ 号时退回 ``tohka``，不猜会话。
+        """
+        meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+        channel = meta.get("channel")
+        if channel == self._reflex.QQ_CHANNEL and meta.get("group_id"):
+            return f"qq_group:{meta['group_id']}"
+        if channel == self._reflex.QQ_PRIVATE_CHANNEL and meta.get("user_id"):
+            return f"qq_private:{meta['user_id']}"
+        return "tohka"
+
+    def _history_line(self, event: dict[str, Any]) -> str:
+        """The text kept in the history: ``[<sender_name>] <text>`` for QQ, the plain text otherwise.
+
+        中文：记进历史的文本。QQ 群聊 / 私信的每条记录前加发送者名称（``[小明] 十香在吗``），小模型
+        才能分清谁在说话；其它频道没有多人对话，保持原文。
+        """
+        text = str(event.get("text") or "")
+        meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
+        if meta.get("channel") in (self._reflex.QQ_CHANNEL, self._reflex.QQ_PRIVATE_CHANNEL):
+            sender = str(meta.get("sender_name") or meta.get("user_id") or "").strip()[:40]
+            if sender:
+                return f"[{sender}] {text}"
+        return text
+
+    def _history_push(self, key: str, entry: dict[str, Any]) -> None:
+        """向某个会话的历史追加一条，只保留该会话最近 reflex.RECENT_LINES 条；会话数超过上限时
+        丢掉最久没用到的那个（把刚用到的会话移到末尾，保持 LRU 顺序）。"""
+        lines = self._history.pop(key, None)
+        if lines is None:
+            if len(self._history) >= HISTORY_SESSIONS:
+                self._history.pop(next(iter(self._history)), None)
+            lines = []
+        self._history[key] = lines  # re-insert: most recently used goes last
+        lines.append(entry)
+        del lines[:-self._reflex.RECENT_LINES]
 
     async def handle(self, event: dict[str, Any]) -> str:
         """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"`` or ``"failed"``: never raises.
@@ -113,8 +153,9 @@ class WatcherDaemon:
         source = str(event.get("source") or "system")
         started = self._mono()
         self.last_event_at = self._clock()
+        key = self._session_key(event)  # 该事件所属会话的历史键，决定带哪一段近期对话给小模型
         try:
-            choice = await asyncio.to_thread(self._decide_fn, event, list(self._recent))
+            choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
             if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
                 reply = choice["reply"]
                 await self.adapter.present(reply, pet=source == "pet")
@@ -143,11 +184,11 @@ class WatcherDaemon:
             self.counters["failed"] += 1
             self.last_error = type(exc).__name__
             outcome = "failed"
-        # 只把用户/聊天来源的事件（以及被反射层应答时的十香台词）记入最近窗口，供下一次判定参考。
+        # 只把用户/聊天来源的事件（以及被反射层应答时的十香台词）记入该会话的最近窗口，供下一次判定参考。
         if source in ("user", "chat"):
-            self._recent_push({"source": source, "text": str(event.get("text") or "")[:200], "zh": outcome})
+            self._history_push(key, {"source": source, "text": self._history_line(event)[:200], "zh": outcome})
         if outcome == "reflex" and source in ("user", "chat"):
-            self._recent_push({"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
+            self._history_push("tohka", {"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
         self.handled.append({"source": source, "outcome": outcome})
         del self.handled[:-50]
         # 脱敏日志：只有来源、结果、耗时和计数，没有事件文本。

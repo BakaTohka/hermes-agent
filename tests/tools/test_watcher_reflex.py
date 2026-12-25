@@ -173,6 +173,19 @@ def test_system_and_chat_events_without_a_model_answer():
     assert choice["route"] == "escalate"
 
 
+def test_group_rules_also_report_messages_aimed_at_koishi():
+    """群友在找 Koishi（C1all0）、在跟他说话或问他事情时也要上报，方便十香帮忙搭话。"""
+    instruction = reflex.group_instruction({})
+    assert "C1all0" in instruction and "Koishi" in instruction
+    assert "帮忙搭话" in instruction
+
+
+def test_recent_block_keeps_the_speaker_name_of_a_qq_line():
+    """群聊 / 私聊的历史记录形如 “[小明] 十香在吗”：提示块原样保留发送者名称，小模型才分得清谁在说话。"""
+    block = reflex._recent_block([{"source": "chat", "text": "[小明] 十香在吗", "zh": "escalate"}])
+    assert "[小明] 十香在吗" in block
+
+
 def test_json_answer_is_read_with_or_without_a_code_fence():
     assert reflex.parse_json_object('```json\n{"ja": " ok "}\n```') == {"ja": " ok "}
     assert reflex.parse_json_object('Sure! {"ja": "a"} done') == {"ja": "a"}

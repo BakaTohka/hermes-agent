@@ -12,15 +12,19 @@ is batched or summarized on a timer: a turn answered locally wakes nobody, and e
 main session is one line.
 
 Each call is its own request: the system prompt, the event and at most ``RECENT_LINES`` lines of
-what this daemon just said, so the cost never grows with the daemon's uptime. The endpoint is the
-profile's ``delegation`` route, resolved through Hermes' own resolver and held in memory only.
+what was just said in the same conversation (the daemon keeps that history per conversation, so
+two QQ groups or a private chat never see each other's lines), so the cost never grows with the
+daemon's uptime. The endpoint is the profile's ``delegation`` route, resolved through Hermes' own
+resolver and held in memory only.
 
 调用失败时，事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
 
 QQ 群消息（``meta.channel == "qq_group"``）另有一条硬规则：只允许“忽略”或“上报”两种结果，反射层绝不在群里
 发言——群友之间的闲聊静默忽略，@ 十香、与十香 / Koishi 有关、或十香 15 分钟内刚在群里发过言（事件的
-``meta.recent_self_msg``）之后群友的接话，上报主会话并附上发送者名字。判定指令和上报文案都用简体中文。
-QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都原样上报主会话（附发送者名字），绝不静默吞掉。
+``meta.recent_self_msg``）之后群友的接话，上报主会话。判定指令和上报文案都用简体中文。
+QQ 上报的 intent 只写“谁、在哪个会话”：群消息带发送者昵称、QQ 号和 ``[group:<群号>]``，私信带发送者昵称和
+``(private:<QQ号>)``；原话由 daemon 另附在 ``raw`` 里，context 不再写套话。
+QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都上报主会话，绝不静默吞掉。
 
 【中文说明】
 职责：watcher 的反射层——每个事件至多一次无状态的小模型调用，也可能完全不调用。
@@ -30,8 +34,10 @@ QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都原
   单纯的“在吗/喂喂”。凡是带实际内容的话都上报；其中状态、行程、情绪的变动
   （``is_state_change``）命中关键词后连小模型都不调，直接上报，避免被当成闲聊吞掉。
 - 没有周期同步摘要：本地应答过的回合不打扰主会话，需要主会话知道的事每条都单独上报一行。
-- 每次调用都是独立请求：系统提示 + 当前事件 + 最近 RECENT_LINES 条本 daemon 说过的话，不累积
-  历史，所以调用成本不随 daemon 运行时长增长。
+- 每次调用都是独立请求：系统提示 + 当前事件 + 同一会话最近 RECENT_LINES 条对话（daemon 按会话分别保存），
+  不累积历史，所以调用成本不随 daemon 运行时长增长。
+- QQ 上报的 intent 只写发送者和会话标识（群：昵称(QQ号) [group:群号]；私信：昵称 (private:QQ号)），
+  原话在 raw 里，context 留空或不写套话。
 - 端点取 profile 的 delegation 路由（默认 ``group/auto``），经 Hermes 自己的解析器得到，
   只保存在内存中，并按 ENDPOINT_TTL_S 重新解析，使配置修改能作用到运行中的 daemon。
 - 调用失败时事件仍有去处：pet / idle 事件用规则台词（``canned_reply``），用户说过的话一律上报主会话。
@@ -52,7 +58,7 @@ REFLEX_MODEL_HINT = "watcher reflex"
 ENDPOINT_TTL_S = 600.0
 REQUEST_TIMEOUT_S = 20.0
 MAX_TOKENS = 180
-# 带入提示词的最近对话条数 / 日文、中文字符数上限。
+# 带入提示词的、同一会话的最近对话条数 / 日文、中文字符数上限。
 RECENT_LINES = 6
 JA_LIMIT = 120
 ZH_LIMIT = 200
@@ -338,7 +344,8 @@ GROUP_RULES = (
     "这条消息来自十香所在的一个 QQ 群。群里的成员都不是 Koishi（除非消息里明确说到）：发言的是其他群友，"
     "十香正安静地看着群聊。请判断这条消息值不值得告诉主会话。\n"
     "应当上报（escalate）：有人 @ 十香或提到她；有人提到 Koishi；有人问了一句期待得到回答的话；"
-    "说了 Koishi 会想知道的事（涉及他的安排、有人问起他、有话想带给他）；或者话题有意思、适合十香插一句话。\n"
+    "说了 Koishi 会想知道的事（涉及他的安排、有人问起他、有话想带给他）；有人在找 Koishi（群昵称 C1all0）、"
+    "正在跟他说话或问他事情——即使没提到十香也上报，好让十香帮忙搭话；或者话题有意思、适合十香插一句话。\n"
     "可以忽略（ignore）：群友之间与十香、Koishi 都无关的闲聊——互相打招呼、梗图、刷屏、只回表情、随口闲谈。\n"
 )
 # 十香刚在群里主动发过言时追加的规则：这段时间里的发言默认是对她的回应，宁可多报。
@@ -399,43 +406,58 @@ def is_private_chat(event: dict[str, Any]) -> bool:
     return meta.get("channel") == QQ_PRIVATE_CHANNEL
 
 
-def _decide_private_chat(event: dict[str, Any]) -> dict[str, Any]:
-    """A QQ private message always escalates as it was said: no model call, never ignored.
+def _qq_speaker(meta: dict[str, Any], fallback: str) -> str:
+    """``<昵称>(<QQ号>)``: who sent a QQ message, so the main session can address them.
 
-    中文：QQ 私信直接上报主会话，不调小模型，绝不静默吞掉。intent 写明是哪位好友的私信和原话
-    （daemon 另附 raw 原文），context 提醒主会话：对方在等十香本人回复，watcher 自己不会回。
+    中文：QQ 消息的发送者——有昵称和 QQ 号时写成 ``昵称(QQ号)``；只有其中一个时就只写那一个，
+    都没有才用 fallback。昵称本身就是 QQ 号（qq.py 的兜底）时不重复写。
+    """
+    name = _clean(meta.get("sender_name"), 40)
+    user_id = _clean(meta.get("user_id"), 20)
+    if name and user_id and name != user_id:
+        return f"{name}({user_id})"
+    return name or user_id or fallback
+
+
+def _decide_private_chat(event: dict[str, Any]) -> dict[str, Any]:
+    """A QQ private message always escalates: no model call, never ignored.
+
+    中文：QQ 私信直接上报主会话，不调小模型，绝不静默吞掉。intent 只写发送者和会话
+    ``QQ私信 <昵称> (private:<QQ号>)``；原话由 daemon 附在 ``raw`` 里，所以这里不再重复，
+    context 留空。
     """
     meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
-    sender = _clean(meta.get("sender_name"), 40) or "QQ好友"
-    text = _clean(event.get("text"), 200)
-    return {"route": "escalate", "intent": f"QQ私信 {sender} 说：{text}",
-            "context": "这是发给十香的 QQ 私信，原样上报，未经小模型判定；对方在等十香本人回复，watcher 自己不会回。",
-            "cue": ""}
+    user_id = _clean(meta.get("user_id"), 20)
+    who = _clean(meta.get("sender_name"), 40) or user_id or "QQ好友"  # 没昵称就用 QQ 号
+    return {"route": "escalate", "intent": f"QQ私信 {who} (private:{user_id})" if user_id else f"QQ私信 {who}",
+            "context": "", "cue": ""}
 
 
 def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
                        call: Callable[..., dict[str, Any]]) -> dict[str, Any]:
     """A QQ group message ends one of two ways: ``{"route": "ignore"}`` (chatter between other members;
-    the daemon drops it silently) or an ``escalate`` report carrying the speaker's name. Never a
+    the daemon drops it silently) or an ``escalate`` report naming the speaker and the group. Never a
     ``reflex`` answer: the channel shows nothing the reflex layer writes.
 
-    中文：QQ 群消息只有两种结局——“忽略”（群友之间的闲聊，daemon 静默丢弃）或“上报”（带发送者名字
-    交给主会话），绝不返回 reflex 应答。要点：
+    中文：QQ 群消息只有两种结局——“忽略”（群友之间的闲聊，daemon 静默丢弃）或“上报”（带发送者和群号
+    交给主会话），绝不返回 reflex 应答。上报的 intent 一律以 ``QQ群 <发送者> [group:<群号>]`` 开头，
+    原话在 ``raw`` 里，context 只在有用时才写（比如点明这句多半在回应十香刚说的话）。要点：
     - 被 @ 的一定上报，且不调小模型；
     - 十香 15 分钟内刚在群里发过言时（``meta.recent_self_msg``），提示词要求群友的回复、接茬一律上报
       （见 group_instruction）；是否已跑题由小模型判断，它答“ignore”才忽略；
-    - 小模型答“ignore”才忽略；答“escalate”则把发送者名字写进 intent 上报；
+    - 小模型答“ignore”才忽略；答“escalate”则带上发送者和群号上报；
     - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息。
     """
     meta = event.get("meta") if isinstance(event.get("meta"), dict) else {}
-    sender = _clean(meta.get("sender_name"), 40) or "群友"
+    speaker = _qq_speaker(meta, "群友")
+    where = f" [group:{_clean(meta.get('group_id'), 20)}]" if _clean(meta.get("group_id"), 20) else ""
+    prefix = f"QQ群 {speaker}{where}"
     text = _clean(event.get("text"), 200)
     if meta.get("mentions_bot"):
-        return {"route": "escalate", "intent": f"QQ群里 {sender} @了十香：{text}",
-                "context": "群里有人点名找十香，是否在群里回复由你决定；watcher 自己不会发言。", "cue": ""}
+        return {"route": "escalate", "intent": f"{prefix} @了十香：{text}", "context": "", "cue": ""}
     answer: Any = None
     try:
-        answer = _request(f"发言的群友昵称：{sender}。\n" + group_instruction(meta), event, recent, call)
+        answer = _request(f"发言的群友昵称：{speaker}。\n" + group_instruction(meta), event, recent, call)
     except ReflexError:
         pass
     if not isinstance(answer, dict):  # a failed call or an unreadable answer: the line goes up as it was said
@@ -443,16 +465,14 @@ def _decide_group_chat(event: dict[str, Any], recent: list[dict[str, Any]],
     if str(answer.get("act") or "") == "ignore":
         return {"route": "ignore"}
     if _clean(answer.get("intent"), 300):
-        return {"route": "escalate", "intent": f"QQ群 {sender}：{_clean(answer.get('intent'), 300)}",
+        return {"route": "escalate", "intent": f"{prefix}：{_clean(answer.get('intent'), 300)}",
                 "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120)}
     # 未经小模型总结的兜底：十香刚发过言时顺带说明这一点，主会话才知道这句话多半是在回应她。
     recent_self = meta.get("recent_self_msg")
+    context = ""
     if isinstance(recent_self, dict) and _clean(recent_self.get("text"), 120):
-        context = (f"这条群消息未经小模型判定，原样上报；十香刚才在群里发过："
-                   f"「{_clean(recent_self.get('text'), 120)}」，这句话多半是在回应十香。")
-    else:
-        context = "这条群消息未经小模型判定，原样上报。"
-    return {"route": "escalate", "intent": f"QQ群 {sender} 说：{text}", "context": context, "cue": ""}
+        context = f"十香刚才在群里说：「{_clean(recent_self.get('text'), 120)}」，这句多半是在回应她。"
+    return {"route": "escalate", "intent": f"{prefix} 说：{text}", "context": context, "cue": ""}
 
 
 def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,

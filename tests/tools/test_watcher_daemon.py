@@ -223,7 +223,7 @@ async def test_reflex_events_are_answered_on_the_channel_and_never_spooled(tmp_p
     assert [pet for _, pet in adapter.presented] == [True, False]
     assert not (tmp_path / "events.jsonl").exists(), "nothing wakes the main session"
     assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0}
-    assert [(r["source"], r["text"], r["zh"]) for r in daemon._recent] == [
+    assert [(r["source"], r["text"], r["zh"]) for r in daemon._history["tohka"]] == [
         ("user", "你好", "reflex"), ("tohka", "なんだ？", "怎么了？")], (
         "the daemon remembers only what just happened: what was said and how it was handled, what was answered")
 
