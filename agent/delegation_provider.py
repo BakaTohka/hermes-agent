@@ -45,6 +45,10 @@ from agent.provider_base import ProviderBase
 RESERVED_TASK_PARAMETERS = frozenset({
     "goal", "context", "index", "output_schema", "images", "group", "role", "toolsets",
     "acp_command", "acp_args", "provider", "model", "base_url", "api_key", "api_mode",
+    # subagent-sandbox-docker：终端沙箱轨道（"docker" | "local"）由核心 schema 声明并在 spawn 时消费，
+    # 属于核心自有字段而非 delegation 后端参数——列入保留集，_route_one 才不会把它当成
+    # “当前后端未声明的参数”而拒绝任务（default 后端不声明任何额外参数）。
+    "sandbox",
 })
 
 #: Keys a route may carry; anything else in a provider's answer is ignored.

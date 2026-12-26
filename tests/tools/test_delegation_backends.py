@@ -511,3 +511,22 @@ def test_an_unavailable_replacement_default_falls_back_to_the_bundled_strategy(m
         if current is not None:
             _registry.restore_registration("default", current, previous)
 
+
+def test_the_default_backend_accepts_the_core_sandbox_track(tmp_path, monkeypatch, recorded):
+    """``sandbox``（docker|local）是核心 schema 声明的每任务字段：default 后端不声明任何额外参数，
+    也必须放行它并原样传给子代理构建（之前被当成“当前后端未声明参数”拒绝整个任务）。"""
+    from agent.subagents.spawn import delegate_task
+
+    pinned = {"model": "pinned-model", "base_url": "http://127.0.0.1:9/v1", "api_key": "k"}
+    _, manager = _home(tmp_path, monkeypatch, {**pinned}, plugins=())
+    try:
+        out = json.loads(delegate_task(tasks=[
+            {"goal": "run inside the docker sandbox container", "sandbox": "docker"},
+            {"goal": "run on the host with full privileges", "sandbox": "local"},
+            {"goal": "run with the default sandbox track"},
+        ], parent_agent=_parent()))
+        assert [r["status"] for r in out["results"]] == ["completed"] * 3
+        assert [b["sandbox"] for b in recorded] == ["docker", "local", None]
+    finally:
+        manager.unload()
+

@@ -122,6 +122,69 @@ class NormalizeTest(_SandboxCase):
         self.assertEqual(prop["type"], "string")
 
 
+class RouteValidationTest(_SandboxCase):
+    """delegation 路由校验必须把核心自有的 ``sandbox`` 字段放行（patch F 回归）。"""
+
+    def test_sandbox_is_a_reserved_core_task_parameter(self):
+        from agent.delegation_provider import RESERVED_TASK_PARAMETERS
+        self.assertIn("sandbox", RESERVED_TASK_PARAMETERS)
+
+    def test_default_backend_accepts_a_task_carrying_sandbox(self):
+        """default 后端不声明任何额外参数：sandbox 不得被当成“未声明参数”而拒绝任务。"""
+        from agent.subagents.routes import _route_one
+        from plugins.delegation.default import DefaultDelegationProvider
+
+        provider = DefaultDelegationProvider()
+        for value in ("docker", "local", None):
+            task = {"goal": "a task with a sandbox track", "sandbox": value}
+            self.assertEqual(_route_one(provider, {}, 0, task, {}), {})
+
+    def test_undeclared_parameters_are_still_refused(self):
+        from agent.delegation_provider import DelegationRouteError
+        from agent.subagents.routes import _route_one
+        from plugins.delegation.default import DefaultDelegationProvider
+
+        with self.assertRaises(DelegationRouteError) as ctx:
+            _route_one(DefaultDelegationProvider(), {}, 0, {"goal": "g", "tier": "a"}, {})
+        self.assertIn("does not take 'tier'", str(ctx.exception))
+
+    def test_sandbox_never_reaches_the_backends_route_task(self):
+        """sandbox 归核心（spawn 时消费），不进入 provider 的 route_task 载荷。"""
+        from agent.delegation_provider import DelegationProvider
+        from agent.subagents.routes import _route_one
+
+        seen = []
+
+        class Spy(DelegationProvider):
+            @property
+            def name(self):
+                return "spy"
+
+            def route_task(self, task, config):
+                seen.append(dict(task))
+                return {}
+
+        _route_one(Spy(), {}, 0, {"goal": "g", "sandbox": "docker"}, {})
+        self.assertEqual(seen, [{"goal": "g", "context": None, "index": 0}])
+
+    def test_a_provider_cannot_declare_sandbox_as_its_own_parameter(self):
+        from agent.delegation_provider import DelegationProvider
+        from agent.subagents.routes import _declared_parameters
+
+        class Greedy(DelegationProvider):
+            @property
+            def name(self):
+                return "greedy"
+
+            def task_parameters(self, config):
+                return {"sandbox": {"type": "string"}, "tier": {"type": "string"}}
+
+            def route_task(self, task, config):
+                return {}
+
+        self.assertEqual(set(_declared_parameters(Greedy(), {})), {"tier"})
+
+
 class RouteTest(_SandboxCase):
     CMD = "id -un && cat /root/.hermes/keys/SCHEMA.md"
 
