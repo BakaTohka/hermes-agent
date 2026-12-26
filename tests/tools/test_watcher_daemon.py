@@ -454,7 +454,7 @@ async def test_group_messages_are_logged_line_by_line_for_the_daily_summary(tmp_
     assert await daemon.handle(_group_message("哈哈哈哈", sender_name="小红", user_id=8)) == "pending"
     clock[0] = _CST_MIDNIGHT - 60  # 前一天 23:59：另一个日期的文件
     assert await daemon.handle(_group_message("晚安")) == "pending"
-    # 三条都还在攒批队列里：日志已经逐条写好，判定要等冲刷（满 5 条 / 静默超时 / @ 十香）。
+    # 三条都还在攒批队列里：日志已经逐条写好，判定要等冲刷（满 10 条 / 静默超时 / @ 十香短静默）。
     assert seen == []
     assert await daemon._flush_group("qq_group:784216851") == "ignored"
     assert len(seen) == 1 and len(seen[0]["meta"]["batch"]) == 3, "写日志不影响攒批，冲刷后整批只判定一次"

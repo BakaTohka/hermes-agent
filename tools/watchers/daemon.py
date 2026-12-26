@@ -24,11 +24,14 @@ QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最
 （只入历史、不触发模型调用），小模型返回的原始 JSON 判定作为紧随其后的 ``assistant`` 消息续接；超过上限时
 一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。QQ 私信与 tohka 频道仍用旧的近期对话
 记录格式（``self._history``），行为不变；不同群和私信之间不会串台。
-QQ 群消息按群攒批防抖（``self._pending``，每个 ``qq_group:<群号>`` 一个队列）：新消息先进该群队列，
-攒满 ``HERMES_QQ_BATCH_SIZE`` 条（默认 5）、静默超过 ``HERMES_QQ_BATCH_WAIT_S`` 秒（默认 20，由主循环
-定时唤醒冲刷）或有人 @ 十香（``mentions_bot``）时，立刻把整批打包成一条消息（单条按 group_msg JSON，
-多条按 ``{"type":"group_batch","group_id":...,"messages":[...]}``）交给小模型，整批只花一次调用；QQ 私聊
-和 tohka 频道不攒批，保持实时响应。只进队还没冲刷的群消息，``handle`` 返回 ``"pending"``。
+QQ 群消息按群攒批防抖（``self._pending``，每个 ``qq_group:<群号>`` 一个队列）：新消息先进该群队列并重置
+该群的最后消息时间（等一段静默期、没人再接新消息时才统一冲刷，不半截抢话）；静默超过
+``HERMES_QQ_BATCH_WAIT_S`` 秒（默认 20，由主循环定时唤醒冲刷）或攒满 ``HERMES_QQ_BATCH_SIZE`` 条
+（默认 10，防止一直刷屏永远等不到静默）时，把整批打包成一条消息（单条按 group_msg JSON，多条按
+``{"type":"group_batch","group_id":...,"messages":[...]}``）交给小模型，整批只花一次调用；当前批里
+包含 @ 十香（``mentions_bot``）时不再 0 秒立刻冲刷，而是改用短静默等待（``HERMES_QQ_MENTION_WAIT_S``，
+默认 5 秒），等对方把连发的下一两句说完再一起处理。QQ 私聊和 tohka 频道不攒批，保持实时响应。
+只进队还没冲刷的群消息，``handle`` 返回 ``"pending"``。
 每条群消息（十香自己的发言除外）另追加一行到 ``<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log``
 （``HH:MM <昵称>：<正文>``，Asia/Shanghai 日期），供每日总结脚本读取；写失败静默跳过，绝不阻塞主循环。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
@@ -64,18 +67,21 @@ _TOKEN_ENV = "TOHKA_MCP_TOKEN"
 GROUP_MESSAGES_LIMIT = 40
 GROUP_MESSAGES_KEEP = 28
 
-# QQ 群攒批防抖：每个群一个 pending 队列，攒满 QQ_BATCH_SIZE 条、静默超过 QQ_BATCH_WAIT_S 秒或有人 @ 十香
-# 时冲刷成一条消息交给小模型。两个值都可用环境变量覆盖（便于调试与测试）。
-QQ_BATCH_SIZE = 5
+# QQ 群攒批防抖：每个群一个 pending 队列，攒满 QQ_BATCH_SIZE 条（硬上限）或静默超过等待时间时
+# 冲刷成一条消息交给小模型。普通群聊等 QQ_BATCH_WAIT_S 秒；批里含 @ 十香 时改用短静默等待
+# QQ_MENTION_WAIT_S 秒（等对方把连发的下一两句说完再一起处理）。三个值都可用环境变量覆盖。
+QQ_BATCH_SIZE = 10
 QQ_BATCH_WAIT_S = 20.0
+QQ_MENTION_WAIT_S = 5.0
 QQ_BATCH_SIZE_ENV = "HERMES_QQ_BATCH_SIZE"
 QQ_BATCH_WAIT_ENV = "HERMES_QQ_BATCH_WAIT_S"
+QQ_MENTION_WAIT_ENV = "HERMES_QQ_MENTION_WAIT_S"
 
 
 def qq_batch_size() -> int:
-    """每次冲刷前攒够多少条群消息（``HERMES_QQ_BATCH_SIZE``，默认 5）。
+    """每次冲刷前攒够多少条群消息（``HERMES_QQ_BATCH_SIZE``，默认 10）。
 
-    中文：每次调用都重新读环境变量；没配、不是整数或不是正数时用默认值 5，绝不因为配错就禁用攒批。
+    中文：每次调用都重新读环境变量；没配、不是整数或不是正数时用默认值 10，绝不因为配错就禁用攒批。
     """
     raw = os.environ.get(QQ_BATCH_SIZE_ENV, "").strip()
     try:
@@ -96,6 +102,20 @@ def qq_batch_wait_s() -> float:
     except ValueError:
         return QQ_BATCH_WAIT_S
     return value if value >= 0 else QQ_BATCH_WAIT_S
+
+
+def qq_mention_wait_s() -> float:
+    """当前批含 @ 十香 时的短静默等待（``HERMES_QQ_MENTION_WAIT_S``，默认 5 秒）。
+
+    中文：@ 十香 不再 0 秒立刻冲刷，而是等对方把连发的下一两句打完再一起处理；每次调用都重新读
+    环境变量，没配、不是数字或为负数时用默认值 5.0，允许 0（到期立刻冲刷）。
+    """
+    raw = os.environ.get(QQ_MENTION_WAIT_ENV, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return QQ_MENTION_WAIT_S
+    return value if value >= 0 else QQ_MENTION_WAIT_S
 
 # QQ 群聊日志目录：<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log，每行 ``HH:MM <昵称>：<正文>``。
 # daemon 收到群消息时顺手追加一行，供每日总结脚本（<HERMES_HOME>/scripts/qq_group_daily_summary.py）读取；
@@ -198,8 +218,10 @@ class WatcherDaemon:
         self._messages: dict[str, list[dict[str, str]]] = {}
         # QQ 群攒批防抖：每个 qq_group:<群号> 一个待判定消息队列（self._pending），以及该队列最后一条新消息
         # 到达时的单调时钟（self._pending_at，用来算静默时长、决定主循环下次唤醒的时刻）。
+        # self._pending_mention 记录当前批里含 @ 十香 的群：它们的静默等待改用较短的 mention 等待。
         self._pending: dict[str, list[dict[str, Any]]] = {}
         self._pending_at: dict[str, float] = {}
+        self._pending_mention: set[str] = set()
         # last_sent.json 同步状态：每个会话键已同步到的发送时间戳，以及不再回放的时间下限。
         self._self_synced: dict[str, float] = {}
         self._self_sync_floor = clock() - qq.SELF_ACTIVE_WINDOW_S
@@ -403,7 +425,7 @@ class WatcherDaemon:
     async def _flush_group(self, key: str, *, trigger: str = "") -> str:
         """把该群 pending 队列打包成一条消息交给小模型判定并清空队列；返回 outcome（队列为空时返回 ``"pending"``）。
 
-        中文：攒批防抖的唯一冲刷点（满批、防抖到期、@ 十香、十香自己发言前都走这里）。要点：
+        中文：攒批防抖的唯一冲刷点（满批硬上限、防抖到期、十香自己发言前都走这里）。要点：
         - 整批只花一次小模型调用：单条按单条 group_msg JSON，多条打包成一条 group_batch JSON；
         - 这批消息作为一条 user 消息追加进该群多轮 messages，判定结果作为 assistant 续接（历史不含当前批）；
         - 结果分派与 ``handle`` 一致：ignore 丢弃、escalate 写 spool（``raw`` 是拼接好的原文）、
@@ -412,6 +434,7 @@ class WatcherDaemon:
         """
         events = self._pending.pop(key, None) or []
         self._pending_at.pop(key, None)
+        self._pending_mention.discard(key)
         if not events:
             return "pending"
         started = self._mono()
@@ -453,23 +476,36 @@ class WatcherDaemon:
              + (f" error={self.last_error}" if outcome == "failed" else ""))
         return outcome
 
+    def _group_wait_s(self, key: str) -> float:
+        """该群当前这批消息适用的静默等待：含 @ 十香 用短等待，普通群聊用常规等待。
+
+        中文：每次调用都重新读环境变量（便于测试 / 调试即时生效）；判定依据是这一批里有没有 @ 十香，
+        不是最后一条消息有没有 @——先 @ 后补话仍按短静默处理。
+        """
+        return qq_mention_wait_s() if key in self._pending_mention else qq_batch_wait_s()
+
     async def _flush_due(self) -> None:
-        """冲刷所有静默超过防抖时间的群队列（主循环定时唤醒、以及新群消息到来前都会调用）。"""
-        wait = qq_batch_wait_s()
+        """冲刷所有静默超过各自防抖时间的群队列（主循环定时唤醒、以及新群消息到来前都会调用）。
+
+        中文：静默时长从该群最后一条新消息算起（每条新消息都会重置计时器）；含 @ 十香 的批用 5 秒
+        短等待，普通群聊用 20 秒常规等待，两者分别判断是否到期。
+        """
         now = self._mono()
-        due = [key for key, touched in list(self._pending_at.items()) if now - touched >= wait]
+        due = [key for key, touched in list(self._pending_at.items())
+               if now - touched >= self._group_wait_s(key)]
         for key in due:
             await self._flush_group(key, trigger="timeout")
 
     def _wait_timeout(self) -> float:
         """主循环下一轮 asyncio.wait 的等待上限：心跳周期与最早的防抖到期时刻取较小者。
 
-        中文：没有攒着的群消息时就是心跳间隔；有攒着的消息时最多等到最早那个群的防抖到期，
-        这样群里不再有新消息时，主循环也能按时醒来把批次冲刷掉，不必等下一条消息或下一个心跳。
+        中文：没有攒着的群消息时就是心跳间隔；有攒着的消息时最多等到最早那个群的防抖到期
+        （每个群按自己是否含 @ 十香 取对应等待），这样群里不再有新消息时，主循环也能按时醒来
+        把批次冲刷掉，不必等下一条消息或下一个心跳。
         """
         timeout = self._heartbeat_s
         if self._pending_at:
-            earliest = min(self._pending_at.values()) + qq_batch_wait_s()
+            earliest = min(touched + self._group_wait_s(key) for key, touched in self._pending_at.items())
             timeout = min(timeout, max(0.0, earliest - self._mono()))
         return timeout
 
@@ -479,9 +515,11 @@ class WatcherDaemon:
 
         中文：处理单个事件并返回结果类型，绝不抛异常。要点：
         - decide 是同步的小模型调用，所以放到工作线程里执行，避免阻塞事件循环；
-        - QQ 群消息（user/chat）不立刻判定，而是先写进该群 pending 队列：攒满 ``HERMES_QQ_BATCH_SIZE`` 条、
-          静默超过 ``HERMES_QQ_BATCH_WAIT_S`` 秒（主循环定时冲刷）或有人 @ 十香 时，由 ``_flush_group``
-          整批交给小模型；只进队、还没冲刷的消息返回 ``"pending"``；QQ 私聊与 tohka 频道不攒批，保持实时；
+        - QQ 群消息（user/chat）不立刻判定，而是先写进该群 pending 队列并重置该群最后消息时间：
+          静默超过 ``HERMES_QQ_BATCH_WAIT_S`` 秒（默认 20；批里含 @ 十香 时改用
+          ``HERMES_QQ_MENTION_WAIT_S`` 秒的短静默等待，默认 5）或攒满 ``HERMES_QQ_BATCH_SIZE`` 条
+          （默认 10）时，由 ``_flush_group`` 整批交给小模型；只进队、还没冲刷的消息返回 ``"pending"``；
+          QQ 私聊与 tohka 频道不攒批，保持实时；
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
           route == "ignore" 时静默丢弃（如 QQ 群友之间的闲聊），其余一律写入 spool 上报主会话；
         - 来源为 self（十香自己发出的消息）时只记进历史，绝不调用 decide，免得自己回复自己；群里还有攒着
@@ -515,11 +553,14 @@ class WatcherDaemon:
             # 先把已经静默超过防抖时间的队列冲刷掉（这条新消息不并入过期的批次）。
             await self._flush_due()
             self._pending.setdefault(key, []).append(event)
+            # 每来一条新群消息都重置该群的最后消息时间：静默期从最新一条重新算，不半截抢话。
             self._pending_at[key] = self._mono()
-            mentions = bool(meta.get("mentions_bot"))
-            if mentions or len(self._pending[key]) >= qq_batch_size():
-                # 满批或有人 @ 十香：立刻连同当前队列一起冲刷，不干等防抖时间。
-                return await self._flush_group(key, trigger="mention" if mentions else "size")
+            if bool(meta.get("mentions_bot")):
+                # 批里含 @ 十香：不 0 秒立刻冲刷，改记下来让这批用短静默等待，等对方连发的下一两句。
+                self._pending_mention.add(key)
+            if len(self._pending[key]) >= qq_batch_size():
+                # 满批硬上限：立刻连同当前队列一起冲刷，防止一直刷屏永远等不到静默。
+                return await self._flush_group(key, trigger="size")
             self.handled.append({"source": source, "outcome": "pending"})
             del self.handled[:-50]
             _log(f"event source={source} outcome=pending queued={len(self._pending[key])} "

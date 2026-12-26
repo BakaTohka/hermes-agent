@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 
 from tools.watchers import qq, reflex
-from tools.watchers.daemon import GROUP_MESSAGES_KEEP, GROUP_MESSAGES_LIMIT, WatcherDaemon
+from tools.watchers.daemon import (GROUP_MESSAGES_KEEP, GROUP_MESSAGES_LIMIT, WatcherDaemon,
+                                   qq_batch_size, qq_batch_wait_s, qq_mention_wait_s)
 from tools.watchers.spool import read_events
 
 _TOKEN = "qq-test-token-0000"
@@ -827,7 +828,7 @@ async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated
                                                  "context": "", "cue": ""}
 
 
-# ── 攒批防抖：满批 / 静默超时 / @ 十香 立即冲刷 ────────────────────────────────
+# ── 攒批防抖：满批硬上限 / 静默超时 / @ 十香 短静默 ────────────────────────────
 class _GroupAdapter:
     """QQ 适配器的最小替身：present 永远成功，并记下被呈现的反射层应答。"""
 
@@ -849,11 +850,30 @@ def _recording_daemon(tmp_path, decide, *, mono=None) -> WatcherDaemon:
     return daemon
 
 
+def test_qq_batch_defaults_and_env_overrides(monkeypatch):
+    """攒批默认值：普通群聊 20 秒、@ 十香 5 秒短静默、硬上限 10 条；环境变量可覆盖，配错回退默认。"""
+    for name in ("HERMES_QQ_BATCH_SIZE", "HERMES_QQ_BATCH_WAIT_S", "HERMES_QQ_MENTION_WAIT_S"):
+        monkeypatch.delenv(name, raising=False)
+    assert (qq_batch_size(), qq_batch_wait_s(), qq_mention_wait_s()) == (10, 20.0, 5.0)
+    monkeypatch.setenv("HERMES_QQ_MENTION_WAIT_S", "2.5")
+    assert qq_mention_wait_s() == 2.5
+    monkeypatch.setenv("HERMES_QQ_MENTION_WAIT_S", "0")
+    assert qq_mention_wait_s() == 0.0, "允许 0：到期立刻冲刷"
+    for bad in ("", "abc", "-1"):
+        monkeypatch.setenv("HERMES_QQ_MENTION_WAIT_S", bad)
+        assert qq_mention_wait_s() == 5.0, "配错回退默认 5 秒"
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "7")
+    assert qq_batch_size() == 7
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "0")
+    assert qq_batch_size() == 10
+
+
 @pytest.mark.asyncio
 async def test_group_messages_are_queued_and_flushed_as_one_batch_at_the_size_limit(tmp_path, monkeypatch):
-    """默认攒 5 条：前 4 条只进队（返回 pending、不调小模型），第 5 条到达时整批打包成一条 group_batch 消息。"""
+    """默认攒 10 条硬上限：前 9 条只进队（返回 pending、不调小模型），第 10 条到达时整批打包成一条 group_batch 消息。"""
     monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
     monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+    monkeypatch.delenv("HERMES_QQ_MENTION_WAIT_S", raising=False)
     calls: list[tuple[dict, list[dict]]] = []
 
     def decide(event, recent):
@@ -862,62 +882,80 @@ async def test_group_messages_are_queued_and_flushed_as_one_batch_at_the_size_li
 
     daemon = _recording_daemon(tmp_path, decide)
     key = f"qq_group:{_GROUP}"
-    for n in range(4):
+    for n in range(9):
         assert await daemon.handle(_group_event(f"闲聊{n}", sender_name=f"群友{n}", user_id=10 + n)) == "pending"
-    assert calls == [] and len(daemon._pending[key]) == 4, "攒批期间不调小模型"
+    assert calls == [] and len(daemon._pending[key]) == 9, "攒批期间不调小模型"
     assert daemon._messages == {}, "还没冲刷的消息不进多轮 messages"
-    assert await daemon.handle(_group_event("第五句", sender_name="小红", user_id=8)) == "ignored"
+    assert await daemon.handle(_group_event("第十句", sender_name="小红", user_id=8)) == "ignored"
     assert len(calls) == 1, "整批只花一次小模型调用"
     event, history = calls[0]
-    assert history == [] and len(event["meta"]["batch"]) == 5
-    assert event["text"] == "群友0: 闲聊0\n群友1: 闲聊1\n群友2: 闲聊2\n群友3: 闲聊3\n小红: 第五句"
+    assert history == [] and len(event["meta"]["batch"]) == 10
+    assert event["text"] == "\n".join([f"群友{n}: 闲聊{n}" for n in range(9)] + ["小红: 第十句"])
     assert daemon._pending == {}, "冲刷后队列清空"
     messages = daemon._messages[key]
     assert [m["role"] for m in messages] == ["user", "assistant"]
     batch = json.loads(messages[0]["content"])
     assert batch["type"] == "group_batch" and batch["group_id"] == str(_GROUP)
-    assert [m["text"] for m in batch["messages"]] == ["闲聊0", "闲聊1", "闲聊2", "闲聊3", "第五句"]
-    assert [m["sender"] for m in batch["messages"]] == ["群友0(10)", "群友1(11)", "群友2(12)", "群友3(13)", "小红(8)"]
+    assert [m["text"] for m in batch["messages"]] == [f"闲聊{n}" for n in range(9)] + ["第十句"]
+    assert [m["sender"] for m in batch["messages"]] == [f"群友{n}({10 + n})" for n in range(9)] + ["小红(8)"]
     assert json.loads(messages[1]["content"]) == {"act": "ignore"}
     assert daemon.counters["ignored"] == 1 and daemon.counters["escalate"] == 0
 
 
 @pytest.mark.asyncio
-async def test_a_mention_flushes_the_queue_at_once_and_a_lone_message_keeps_the_single_format(tmp_path, monkeypatch):
-    """@ 十香（mentions_bot）不干等防抖：立刻连同队列里攒着的消息一起冲刷；队列里只有这一条时仍按单条 group_msg 格式。"""
-    monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
-    monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+async def test_a_mention_waits_a_short_silence_then_flushes_with_the_follow_ups(tmp_path, monkeypatch):
+    """@ 十香（mentions_bot）不再 0 秒立刻冲刷：改用 5 秒短静默等待，等对方把连发的下一两句打完一起处理；
+    连发会重置计时器；队列里只有这一条时仍按单条 group_msg 格式。"""
+    for name in ("HERMES_QQ_BATCH_SIZE", "HERMES_QQ_BATCH_WAIT_S", "HERMES_QQ_MENTION_WAIT_S"):
+        monkeypatch.delenv(name, raising=False)
+    now = [2000.0]
     seen: list[dict] = []
 
     def decide(event, recent):
         seen.append(event)
         return {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：被点名", "context": "", "cue": ""}
 
-    daemon = _recording_daemon(tmp_path, decide)
+    daemon = _recording_daemon(tmp_path, decide, mono=lambda: now[0])
+    daemon._heartbeat_s = 100.0  # 心跳拉长：_wait_timeout 直接反映防抖到期
     key = f"qq_group:{_GROUP}"
-    # 队列为空时 @ 十香：单条消息，按单条 group_msg 格式交给小模型（不包成 batch）。
-    assert await daemon.handle(_group_event("@我 在吗", mentions_bot=True)) == "escalate"
-    assert "batch" not in seen[-1]["meta"] and seen[-1]["text"] == "@我 在吗"
-    assert json.loads(daemon._messages[key][0]["content"])["type"] == "group_msg"
-    # 攒了两条之后有人 @ 十香：第三条立刻连同前两条一起冲刷，不等满 5 条也不等 20 秒。
-    assert await daemon.handle(_group_event("第一条")) == "pending"
-    assert await daemon.handle(_group_event("第二条", sender_name="小红", user_id=8)) == "pending"
-    assert await daemon.handle(_group_event("@我 快看", mentions_bot=True, sender_name="小红", user_id=8)) == "escalate"
-    assert len(seen) == 2, "前两条没有被单独判定，跟第三条合成一批只调一次"
-    batch = json.loads(daemon._messages[key][2]["content"])
-    assert batch["type"] == "group_batch"
-    assert [m["text"] for m in batch["messages"]] == ["第一条", "第二条", "@我 快看"]
-    assert batch["messages"][-1]["mentions_bot"] is True
+    # 队列为空时 @ 十香：不立刻冲刷，进入 5 秒短静默等待。
+    assert await daemon.handle(_group_event("@我 在吗", mentions_bot=True)) == "pending"
+    assert seen == [] and len(daemon._pending[key]) == 1
+    assert daemon._wait_timeout() == pytest.approx(5.0), "@ 十香 用 5 秒短静默，而不是 20 秒常规等待"
+    now[0] += 4.0  # 2004：还没静默满 5 秒
+    await daemon._flush_due()
+    assert seen == [] and len(daemon._pending[key]) == 1, "短静默未满不冲刷"
+    # 对方接着补一句（没再 @）：计时器重置，新的 5 秒静默期从这条开始算。
+    assert await daemon.handle(_group_event("就是问一下今晚播不播", sender_name="小红", user_id=8)) == "pending"
+    assert daemon._wait_timeout() == pytest.approx(5.0)
+    now[0] += 4.5  # 2008.5：离第一条已过 8.5 秒，但离最后一条才 4.5 秒
+    await daemon._flush_due()
+    assert seen == [] and len(daemon._pending[key]) == 2, "连发重置计时器，等对方说完再一起判定"
+    now[0] += 0.6  # 2009.1：最后一条后静默满 5 秒
+    await daemon._flush_due()
+    assert len(seen) == 1, "整批只调一次小模型"
+    batch = seen[0]
+    assert len(batch["meta"]["batch"]) == 2
+    assert batch["text"] == "小明: @我 在吗\n小红: 就是问一下今晚播不播"
+    assert batch["meta"]["batch"][0]["meta"]["mentions_bot"] is True
     assert daemon._pending == {}
     records, _ = read_events(tmp_path / "events.jsonl", 0)
-    assert records[-1]["raw"] == "小明: 第一条\n小红: 第二条\n小红: @我 快看", "上报主会话的 raw 是这批消息的简洁拼接"
+    assert records[-1]["raw"] == "小明: @我 在吗\n小红: 就是问一下今晚播不播", "上报主会话的 raw 是这批消息的简洁拼接"
+    # 队列里只有一条 @ 十香：等满 5 秒后仍按单条 group_msg 格式交给小模型（不包成 batch）。
+    assert await daemon.handle(_group_event("@我 还在吗", mentions_bot=True)) == "pending"
+    now[0] += 5.0
+    await daemon._flush_due()
+    assert len(seen) == 2 and "batch" not in seen[-1]["meta"] and seen[-1]["text"] == "@我 还在吗"
+    assert json.loads(daemon._messages[key][-2]["content"])["type"] == "group_msg"
 
 
 @pytest.mark.asyncio
 async def test_a_silent_group_is_flushed_after_the_debounce_wait(tmp_path, monkeypatch):
-    """静默超过防抖时间（默认 20 秒）就冲刷：队列里攒着的 2 条打包成一条 group_batch，不必等满 5 条。"""
+    """静默超过防抖时间（默认 20 秒）就冲刷：队列里攒着的消息打包成一条 group_batch，不必等满 10 条；
+    每条新消息都会重置计时器，静默期从最后一条重新算。"""
     monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
     monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+    monkeypatch.delenv("HERMES_QQ_MENTION_WAIT_S", raising=False)
     now = [1000.0]
     calls: list[dict] = []
 
@@ -935,9 +973,15 @@ async def test_a_silent_group_is_flushed_after_the_debounce_wait(tmp_path, monke
     assert daemon._wait_timeout() == pytest.approx(10.0), "等待上限取心跳与最早防抖到期时刻的较小者"
     await daemon._flush_due()
     assert calls == [] and len(daemon._pending[key]) == 2, "没到防抖时间不冲刷"
-    now[0] += 10.1
+    # 1024 又来一条（离原到期 1025 还差 1 秒）：计时器重置，新的到期时刻是 1044。
+    now[0] = 1024
+    assert await daemon.handle(_group_event("第三条", sender_name="小刚", user_id=9)) == "pending"
+    now[0] = 1026  # 已过原到期 1025，但离最后一条只静默 2 秒
     await daemon._flush_due()
-    assert len(calls) == 1 and len(calls[0]["meta"]["batch"]) == 2, "静默满 20 秒整批冲刷"
+    assert calls == [] and len(daemon._pending[key]) == 3, "新消息重置计时器，不会半截抢话"
+    now[0] = 1044.1  # 离最后一条（1024）静默满 20 秒
+    await daemon._flush_due()
+    assert len(calls) == 1 and len(calls[0]["meta"]["batch"]) == 3, "静默满 20 秒整批冲刷"
     assert daemon._pending == {} and daemon._wait_timeout() == pytest.approx(daemon._heartbeat_s)
 
 
