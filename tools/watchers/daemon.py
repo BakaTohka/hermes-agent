@@ -24,6 +24,8 @@ QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最
 （只入历史、不触发模型调用），小模型返回的原始 JSON 判定作为紧随其后的 ``assistant`` 消息续接；超过上限时
 一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。QQ 私信与 tohka 频道仍用旧的近期对话
 记录格式（``self._history``），行为不变；不同群和私信之间不会串台。
+每条群消息（十香自己的发言除外）另追加一行到 ``<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log``
+（``HH:MM <昵称>：<正文>``，Asia/Shanghai 日期），供每日总结脚本读取；写失败静默跳过，绝不阻塞主循环。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
 设计边界：没有回合预算，也没有子代理停滞监控——没有事件就不调模型；单个事件处理失败只计数并跳过，
 不会让 daemon 退出。``stop`` 即来自 ``watcher_tool`` 的 SIGTERM，daemon 随后写出 ``state: stopped`` 并退出。
@@ -36,9 +38,11 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -53,6 +57,56 @@ _TOKEN_ENV = "TOHKA_MCP_TOKEN"
 # 批量裁剪（而不是每来一条裁一条）让剩余消息的前缀在多次调用间保持稳定，prompt cache 才能持续命中。
 GROUP_MESSAGES_LIMIT = 20
 GROUP_MESSAGES_KEEP = 12
+
+# QQ 群聊日志目录：<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log，每行 ``HH:MM <昵称>：<正文>``。
+# daemon 收到群消息时顺手追加一行，供每日总结脚本（<HERMES_HOME>/scripts/qq_group_daily_summary.py）读取；
+# HERMES_HOME 未设置时与 qq.py 的 LAST_SENT_PATH 一致，退回 /root/.hermes。
+QQ_GROUP_LOG_DIR = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "watchers" / "qq" / "group_logs"
+# 日志里单条正文的长度上限：只用于每日总结，长文 / 转发截断即可。
+GROUP_LOG_TEXT_LIMIT = 500
+# 日志文件名与时间戳用的时区：中国不实行夏令时，固定 UTC+8 即 Asia/Shanghai，不依赖系统的 tzdata。
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def group_log_path(group_id: Any, now: float | None = None, directory: Path | None = None) -> Path | None:
+    """``<directory>/<群号>-<YYYY-MM-DD>.log`` for the Shanghai day of ``now``; ``None`` without a group id.
+
+    中文：某群在某一天（Asia/Shanghai 日期，``now`` 为收到消息的 epoch 秒，缺省取当前时间）的群聊日志
+    路径。群号只保留数字，防止把别的字符带进文件名；没有群号时返回 None，调用方跳过。
+    """
+    digits = re.sub(r"\D", "", str(group_id or ""))
+    if not digits:
+        return None
+    moment = datetime.fromtimestamp(time.time() if now is None else now, SHANGHAI_TZ)
+    base = QQ_GROUP_LOG_DIR if directory is None else Path(directory)
+    return base / f"{digits}-{moment:%Y-%m-%d}.log"
+
+
+def append_group_log(group_id: Any, text: Any, *, sender: Any = "", now: float | None = None,
+                     directory: Path | None = None) -> bool:
+    """Append ``HH:MM <昵称>：<正文>`` to the group's log for the Shanghai day of ``now``; ``True`` when written.
+
+    中文：把一条 QQ 群消息追加成一行群聊日志（供每日总结脚本读取），成功返回 True。要点：
+    - 正文折叠成单行并截断到 GROUP_LOG_TEXT_LIMIT（换行会破坏“一行一条”的格式），空正文不写；
+    - 昵称同样折叠、限长；时间戳取收到消息的时刻，按 Asia/Shanghai 日期分文件，目录不存在就创建；
+    - 任何异常（没有群号、磁盘不可写等）都在这里吞掉并返回 False——日志只是附属品，绝不影响主循环。
+    """
+    try:
+        path = group_log_path(group_id, now, directory)
+        if path is None:
+            return False
+        body = " ".join(str(text or "").split())
+        if not body:
+            return False
+        body = body[:GROUP_LOG_TEXT_LIMIT] + ("…" if len(body) > GROUP_LOG_TEXT_LIMIT else "")
+        name = " ".join(str(sender or "").split())[:40]
+        moment = datetime.fromtimestamp(time.time() if now is None else now, SHANGHAI_TZ)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{moment:%H:%M} {name}：{body}\n")
+        return True
+    except Exception:
+        return False
 
 # 以文件方式运行时（daemon 从仓库根目录启动）__package__ 为空，需要手动把仓库根目录加入导入路径。
 if __package__ in (None, ""):  # run as a file by a daemon launched from the checkout root
@@ -309,6 +363,12 @@ class WatcherDaemon:
             _log(f"event source=self outcome=self in {self._mono() - started:.2f}s "
                  + " ".join(f"{name}={count}" for name, count in self.counters.items()))
             return "self"
+        # 群消息先记一行群聊日志（与是否上报无关，被忽略的闲聊也要进每日总结）；写失败在函数内静默吞掉。
+        if is_group and source in ("user", "chat"):
+            raw_meta = event.get("meta")
+            group_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            append_group_log(group_meta.get("group_id"), event.get("text"),
+                             sender=group_meta.get("sender_name") or group_meta.get("user_id"), now=self._clock())
         try:
             # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
             self._sync_self_messages()

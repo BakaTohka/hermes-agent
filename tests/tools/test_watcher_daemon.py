@@ -8,12 +8,14 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from tests.tools.watcher_fakes import FakeTohkaBackend, stub_gateway_intent_probe
+from tools.watchers import daemon as daemon_module
 from tools.watchers import spool
 from tools.watchers.daemon import WatcherDaemon
 from tools.watchers.tohka import PetLadder, TohkaAdapter, build_ws_url, mcp_call_tool, server_url_from_mcp
@@ -417,3 +419,72 @@ def test_daemon_subprocess_answers_locally_reports_the_rest_and_stops_on_sigterm
         if process.poll() is None:
             process.kill()
         asyncio.run(backend.stop())
+
+
+# ── QQ 群聊日志与每日总结 ───────────────────────────────────────────────────
+
+# 2026-12-26 00:00 Asia/Shanghai（= 2026-12-25 16:00 UTC）对应的 epoch 秒。
+_CST_MIDNIGHT = datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc).timestamp()
+# 每日总结脚本 qq_group_daily_summary.py 的测试与脚本同目录（<HERMES_HOME>/scripts/test_qq_group_daily_summary.py）：
+# 仓库的 tests/home_io_guard.py 禁止测试读取真实 HERMES_HOME 下的文件，脚本无法从这里加载。
+
+def _group_message(text: str, group_id: str = "784216851", **meta: object) -> dict:
+    return {"source": "chat", "text": text, "priority": 100,
+            "meta": {"channel": "qq_group", "group_id": group_id, "user_id": 7, "sender_name": "小明",
+                     "message_id": 5007, "mentions_bot": False, "is_owner": False, **meta}}
+
+
+@pytest.mark.asyncio
+async def test_group_messages_are_logged_line_by_line_for_the_daily_summary(tmp_path, monkeypatch):
+    """每条群消息追加一行 ``HH:MM <昵称>：<正文>`` 到 <群号>-<Asia/Shanghai 日期>.log，被忽略的闲聊也记；
+    私信、tohka 频道和十香自己的发言不记；跨日按上海日期分成不同文件。"""
+    monkeypatch.setattr(daemon_module, "QQ_GROUP_LOG_DIR", tmp_path / "group_logs")
+    clock = [_CST_MIDNIGHT + 30 * 60]  # 00:30
+    seen: list[dict] = []
+
+    def decide(event, recent):
+        seen.append(event)
+        return {"route": "ignore", "model_answer": {"act": "ignore"}}
+
+    daemon, _ = _daemon(tmp_path, [], decide)
+    daemon._clock = lambda: clock[0]
+    assert await daemon.handle(_group_message("今天 彩六\n上分了吗")) == "ignored"
+    clock[0] += 60
+    assert await daemon.handle(_group_message("哈哈哈哈", sender_name="小红", user_id=8)) == "ignored"
+    clock[0] = _CST_MIDNIGHT - 60  # 前一天 23:59：另一个日期的文件
+    assert await daemon.handle(_group_message("晚安")) == "ignored"
+    assert len(seen) == 3, "写日志不影响原有的判定流程"
+    # 以下事件都不是群消息：私信、tohka 频道、十香自己在群里的发言，都不进群聊日志。
+    private = {"source": "chat", "text": "私信", "meta": {"channel": "qq_private", "user_id": 9, "sender_name": "小红"}}
+    assert await daemon.handle(private) == "ignored"
+    assert await daemon.handle({"source": "user", "text": "本地语音"}) == "ignored"
+    self_echo = {"source": "self", "text": "十香的话", "meta": {"channel": "qq_group", "group_id": "784216851",
+                                                              "user_id": 1, "sender_name": "十香"}}
+    assert await daemon.handle(self_echo) == "self"
+    logs = sorted((tmp_path / "group_logs").iterdir())
+    assert [path.name for path in logs] == ["784216851-2026-12-25.log", "784216851-2026-12-26.log"]
+    assert logs[1].read_text(encoding="utf-8") == "00:30 小明：今天 彩六 上分了吗\n00:31 小红：哈哈哈哈\n"
+    assert logs[0].read_text(encoding="utf-8") == "23:59 小明：晚安\n"
+
+
+@pytest.mark.asyncio
+async def test_a_group_log_that_cannot_be_written_never_fails_the_event(tmp_path, monkeypatch):
+    """日志目录写不了（这里被一个同名文件占住）时静默跳过：事件照常处理，不计 failed。"""
+    monkeypatch.setattr(daemon_module, "QQ_GROUP_LOG_DIR", tmp_path / "occupied")
+    (tmp_path / "occupied").write_text("not a directory", encoding="utf-8")
+    daemon, _ = _daemon(tmp_path, [], lambda event, recent: {"route": "ignore"})
+    assert await daemon.handle(_group_message("有人吗")) == "ignored"
+    assert daemon.counters["failed"] == 0 and daemon.last_error is None
+
+
+def test_append_group_log_skips_empty_text_and_missing_group(tmp_path):
+    """空正文、没有群号的群消息不写；超长正文截成一行并加省略号。"""
+    logs = tmp_path / "group_logs"
+    assert daemon_module.append_group_log("784216851", "   ", sender="小明", now=_CST_MIDNIGHT, directory=logs) is False
+    assert daemon_module.append_group_log(None, "有人吗", now=_CST_MIDNIGHT, directory=logs) is False
+    assert not logs.exists()
+    assert daemon_module.append_group_log("../x784216851", "长" * 600, sender=" 小\n明 ", now=_CST_MIDNIGHT,
+                                         directory=logs) is True
+    line = (logs / "784216851-2026-12-26.log").read_text(encoding="utf-8")
+    assert line == "00:00 小 明：" + "长" * daemon_module.GROUP_LOG_TEXT_LIMIT + "…\n"
+
