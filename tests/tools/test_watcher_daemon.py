@@ -308,7 +308,8 @@ async def test_qq_group_messages_stay_out_of_the_tohka_and_private_history(tmp_p
     group = {"source": "chat", "text": "十香在吗", "priority": 100,
              "meta": {"channel": "qq_group", "group_id": 20001, "user_id": 7, "sender_name": "小明",
                       "mentions_bot": False, "is_owner": False}}
-    assert await daemon.handle(group) == "escalate"
+    assert await daemon.handle(group) == "pending", "群消息先攒批，不立刻判定"
+    assert await daemon._flush_group("qq_group:20001") == "escalate"
     assert seen[-1][1] == []
     assert [m["role"] for m in daemon._messages["qq_group:20001"]] == ["user", "assistant"]
     assert daemon._history == {}, "群消息不再写入旧的 _history"
@@ -448,12 +449,15 @@ async def test_group_messages_are_logged_line_by_line_for_the_daily_summary(tmp_
 
     daemon, _ = _daemon(tmp_path, [], decide)
     daemon._clock = lambda: clock[0]
-    assert await daemon.handle(_group_message("今天 彩六\n上分了吗")) == "ignored"
+    assert await daemon.handle(_group_message("今天 彩六\n上分了吗")) == "pending"
     clock[0] += 60
-    assert await daemon.handle(_group_message("哈哈哈哈", sender_name="小红", user_id=8)) == "ignored"
+    assert await daemon.handle(_group_message("哈哈哈哈", sender_name="小红", user_id=8)) == "pending"
     clock[0] = _CST_MIDNIGHT - 60  # 前一天 23:59：另一个日期的文件
-    assert await daemon.handle(_group_message("晚安")) == "ignored"
-    assert len(seen) == 3, "写日志不影响原有的判定流程"
+    assert await daemon.handle(_group_message("晚安")) == "pending"
+    # 三条都还在攒批队列里：日志已经逐条写好，判定要等冲刷（满 5 条 / 静默超时 / @ 十香）。
+    assert seen == []
+    assert await daemon._flush_group("qq_group:784216851") == "ignored"
+    assert len(seen) == 1 and len(seen[0]["meta"]["batch"]) == 3, "写日志不影响攒批，冲刷后整批只判定一次"
     # 以下事件都不是群消息：私信、tohka 频道、十香自己在群里的发言，都不进群聊日志。
     private = {"source": "chat", "text": "私信", "meta": {"channel": "qq_private", "user_id": 9, "sender_name": "小红"}}
     assert await daemon.handle(private) == "ignored"
@@ -473,8 +477,29 @@ async def test_a_group_log_that_cannot_be_written_never_fails_the_event(tmp_path
     monkeypatch.setattr(daemon_module, "QQ_GROUP_LOG_DIR", tmp_path / "occupied")
     (tmp_path / "occupied").write_text("not a directory", encoding="utf-8")
     daemon, _ = _daemon(tmp_path, [], lambda event, recent: {"route": "ignore"})
-    assert await daemon.handle(_group_message("有人吗")) == "ignored"
+    assert await daemon.handle(_group_message("有人吗")) == "pending"
     assert daemon.counters["failed"] == 0 and daemon.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_tohkas_own_message_flushes_pending_group_messages_first(tmp_path):
+    """群里还有攒着的消息时，十香自己的发言（回显）先冲刷它们再入栈，时间顺序不乱。"""
+    order: list[str] = []
+
+    def decide(event, recent):
+        order.append("decide")
+        return {"route": "ignore"}
+
+    daemon, _ = _daemon(tmp_path, [], decide)
+    assert await daemon.handle(_group_message("群友先说")) == "pending"
+    echo = {"source": "self", "text": "十香接话", "meta": {"channel": "qq_group", "group_id": "784216851",
+                                                          "user_id": 1, "sender_name": "十香"}}
+    assert await daemon.handle(echo) == "self"
+    assert order == ["decide"], "十香发言前先把攒着的群消息冲刷判定"
+    messages = daemon._messages["qq_group:784216851"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+    assert json.loads(messages[0]["content"])["text"] == "群友先说"
+    assert json.loads(messages[2]["content"])["type"] == "self_sent"
 
 
 def test_append_group_log_skips_empty_text_and_missing_group(tmp_path):

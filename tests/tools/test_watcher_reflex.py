@@ -254,6 +254,59 @@ def test_group_ignore_returns_the_raw_model_answer_for_the_assistant_turn():
     assert choice == {"route": "ignore", "model_answer": {"act": "ignore"}}
 
 
+def _batch_event(events: list[dict]) -> dict:
+    """daemon 攒批后合成的批量事件：text 是拼接原文，meta.batch 是这批原始群消息。"""
+    return {"source": "chat", "text": reflex.group_batch_raw(events), "priority": 100,
+            "meta": {"channel": "qq_group", "group_id": "20001", "batch": events}}
+
+
+def test_group_batch_turn_is_one_structured_json_user_message():
+    """攒批后的一批群消息打包成一条 group_batch JSON user 消息，整批只花一次小模型调用。"""
+    events = [_group_event("有人打游戏吗"), _group_event("彩六上分", sender_name="小红", user_id=8)]
+    calls = _Calls({"act": "ignore"})
+    choice = reflex.decide(_batch_event(events), [], complete=calls)
+    assert choice == {"route": "ignore", "model_answer": {"act": "ignore"}}
+    assert len(calls.requests) == 1
+    messages = calls.requests[0]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    content = messages[-1]["content"]
+    assert content == json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":")), "紧凑 JSON，无多余空格"
+    payload = json.loads(content)
+    assert payload["type"] == "group_batch" and payload["group_id"] == "20001"
+    assert [m["text"] for m in payload["messages"]] == ["有人打游戏吗", "彩六上分"]
+    assert [m["sender"] for m in payload["messages"]] == ["小明(7)", "小红(8)"]
+    assert messages[0]["content"] == reflex.GROUP_SYSTEM_PROMPT, "system 仍固定不变，保 prompt cache"
+
+
+def test_group_system_prompt_explains_single_and_batch_messages():
+    """固定提示里写清 user 消息既可能是单条事件（group_msg / self_sent），也可能是 group_batch 批量消息。"""
+    prompt = reflex.GROUP_SYSTEM_PROMPT
+    assert "group_msg" in prompt and "self_sent" in prompt and "group_batch" in prompt
+    assert "messages" in prompt and "整批" in prompt and "单条" in prompt
+    assert "应当上报" in prompt and "可以忽略" in prompt
+
+
+def test_batch_escalation_names_every_speaker_and_falls_back_to_the_joined_lines():
+    """批量上报：intent 前缀列出这批里的发言人；模型不可用时按拼接原文上报，一条都不丢。"""
+    events = [_group_event("十香在吗"), _group_event("在吗", sender_name="小红", user_id=8)]
+    calls = _Calls({"act": "escalate", "intent": "有人在找十香", "context": "群里在叫人", "cue": ""})
+    choice = reflex.decide(_batch_event(events), [], complete=calls)
+    assert choice["route"] == "escalate"
+    assert choice["intent"] == "QQ群 小明(7)、小红(8) [group:20001]：有人在找十香"
+    failed = reflex.decide(_batch_event(events), [], complete=_Calls(error=reflex.ReflexError("HTTP 500")))
+    assert failed["route"] == "escalate"
+    assert failed["intent"] == "QQ群 小明(7)、小红(8) [group:20001] 说：小明: 十香在吗 小红: 在吗"
+    # 三位及以上发言人写成“某某 等 N 人”。
+    crowd = [_group_event("一"), _group_event("二", sender_name="小红", user_id=8),
+             _group_event("三", sender_name="小刚", user_id=9)]
+    choice = reflex.decide(_batch_event(crowd), [], complete=_Calls({"act": "ignore"}))
+    assert choice["route"] == "ignore"
+    choice = reflex.decide(_batch_event(crowd), [], complete=_Calls(
+        {"act": "escalate", "intent": "三个人在聊", "context": "", "cue": ""}))
+    assert choice["intent"] == "QQ群 小明(7) 等 3 人 [group:20001]：三个人在聊"
+    assert reflex.group_batch_raw(crowd) == "小明: 一\n小红: 二\n小刚: 三"
+
+
 def test_recent_block_keeps_the_speaker_name_of_a_qq_line():
     """群聊 / 私聊的历史记录形如 “[小明] 十香在吗”：提示块原样保留发送者名称，小模型才分得清谁在说话。"""
     block = reflex._recent_block([{"source": "chat", "text": "[小明] 十香在吗", "zh": "escalate"}])

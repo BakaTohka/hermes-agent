@@ -672,8 +672,10 @@ def test_a_group_report_without_a_sender_name_or_group_id_degrades_cleanly():
 
 
 @pytest.mark.asyncio
-async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_names(tmp_path):
+async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_names(tmp_path, monkeypatch):
     # 两个群各自维护独立的多轮 messages（user/assistant 续接）；私聊与本地 tohka 仍用旧的近期对话记录。
+    # 攒批上限设成 1：每条群消息立刻冲刷，方便逐条断言历史与裁剪。
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
     seen: list[tuple[dict, list[dict]]] = []
 
     def decide(event, recent):
@@ -730,6 +732,8 @@ async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_name
 async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(tmp_path, monkeypatch):
     # 十香自己发的消息（回显 / last_sent.json 同步）在群里以 self_sent JSON 的 user 消息入栈，
     # 不调 decide、不写 spool、不计数；私聊仍保持旧的 [十香] 历史记录。
+    # 攒批上限设成 1：群友的话立刻冲刷，方便断言判定与历史。
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
     calls: list[tuple[dict, list[dict]]] = []
 
     def decide(event, recent):
@@ -791,7 +795,9 @@ async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(
 
 # ── the daemon ─────────────────────────────────────────────────────────────────
 @pytest.mark.asyncio
-async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated_one(tmp_path):
+async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated_one(tmp_path, monkeypatch):
+    # 攒批上限设成 1：每条群消息立刻判定，逐个断言 ignore / escalate 两种结局。
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
     class Adapter:
         kind = "qq"
 
@@ -819,3 +825,172 @@ async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated
     assert json.loads(messages[1]["content"]) == {"act": "ignore"}
     assert json.loads(messages[3]["content"]) == {"act": "escalate", "intent": "QQ群 小明：问十香在不在",
                                                  "context": "", "cue": ""}
+
+
+# ── 攒批防抖：满批 / 静默超时 / @ 十香 立即冲刷 ────────────────────────────────
+class _GroupAdapter:
+    """QQ 适配器的最小替身：present 永远成功，并记下被呈现的反射层应答。"""
+
+    kind = "qq"
+
+    def __init__(self) -> None:
+        self.presented: list[dict] = []
+
+    async def present(self, reply, *, pet=False) -> bool:
+        self.presented.append(reply)
+        return True
+
+
+def _recording_daemon(tmp_path, decide, *, mono=None) -> WatcherDaemon:
+    """测试用 daemon：可选注入单调时钟（测防抖时不用真等 20 秒）。"""
+    daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=_GroupAdapter(), decide=decide)
+    if mono is not None:
+        daemon._mono = mono
+    return daemon
+
+
+@pytest.mark.asyncio
+async def test_group_messages_are_queued_and_flushed_as_one_batch_at_the_size_limit(tmp_path, monkeypatch):
+    """默认攒 5 条：前 4 条只进队（返回 pending、不调小模型），第 5 条到达时整批打包成一条 group_batch 消息。"""
+    monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+    calls: list[tuple[dict, list[dict]]] = []
+
+    def decide(event, recent):
+        calls.append((event, recent))
+        return {"route": "ignore", "model_answer": {"act": "ignore"}}
+
+    daemon = _recording_daemon(tmp_path, decide)
+    key = f"qq_group:{_GROUP}"
+    for n in range(4):
+        assert await daemon.handle(_group_event(f"闲聊{n}", sender_name=f"群友{n}", user_id=10 + n)) == "pending"
+    assert calls == [] and len(daemon._pending[key]) == 4, "攒批期间不调小模型"
+    assert daemon._messages == {}, "还没冲刷的消息不进多轮 messages"
+    assert await daemon.handle(_group_event("第五句", sender_name="小红", user_id=8)) == "ignored"
+    assert len(calls) == 1, "整批只花一次小模型调用"
+    event, history = calls[0]
+    assert history == [] and len(event["meta"]["batch"]) == 5
+    assert event["text"] == "群友0: 闲聊0\n群友1: 闲聊1\n群友2: 闲聊2\n群友3: 闲聊3\n小红: 第五句"
+    assert daemon._pending == {}, "冲刷后队列清空"
+    messages = daemon._messages[key]
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    batch = json.loads(messages[0]["content"])
+    assert batch["type"] == "group_batch" and batch["group_id"] == str(_GROUP)
+    assert [m["text"] for m in batch["messages"]] == ["闲聊0", "闲聊1", "闲聊2", "闲聊3", "第五句"]
+    assert [m["sender"] for m in batch["messages"]] == ["群友0(10)", "群友1(11)", "群友2(12)", "群友3(13)", "小红(8)"]
+    assert json.loads(messages[1]["content"]) == {"act": "ignore"}
+    assert daemon.counters["ignored"] == 1 and daemon.counters["escalate"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_mention_flushes_the_queue_at_once_and_a_lone_message_keeps_the_single_format(tmp_path, monkeypatch):
+    """@ 十香（mentions_bot）不干等防抖：立刻连同队列里攒着的消息一起冲刷；队列里只有这一条时仍按单条 group_msg 格式。"""
+    monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+    seen: list[dict] = []
+
+    def decide(event, recent):
+        seen.append(event)
+        return {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：被点名", "context": "", "cue": ""}
+
+    daemon = _recording_daemon(tmp_path, decide)
+    key = f"qq_group:{_GROUP}"
+    # 队列为空时 @ 十香：单条消息，按单条 group_msg 格式交给小模型（不包成 batch）。
+    assert await daemon.handle(_group_event("@我 在吗", mentions_bot=True)) == "escalate"
+    assert "batch" not in seen[-1]["meta"] and seen[-1]["text"] == "@我 在吗"
+    assert json.loads(daemon._messages[key][0]["content"])["type"] == "group_msg"
+    # 攒了两条之后有人 @ 十香：第三条立刻连同前两条一起冲刷，不等满 5 条也不等 20 秒。
+    assert await daemon.handle(_group_event("第一条")) == "pending"
+    assert await daemon.handle(_group_event("第二条", sender_name="小红", user_id=8)) == "pending"
+    assert await daemon.handle(_group_event("@我 快看", mentions_bot=True, sender_name="小红", user_id=8)) == "escalate"
+    assert len(seen) == 2, "前两条没有被单独判定，跟第三条合成一批只调一次"
+    batch = json.loads(daemon._messages[key][2]["content"])
+    assert batch["type"] == "group_batch"
+    assert [m["text"] for m in batch["messages"]] == ["第一条", "第二条", "@我 快看"]
+    assert batch["messages"][-1]["mentions_bot"] is True
+    assert daemon._pending == {}
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    assert records[-1]["raw"] == "小明: 第一条\n小红: 第二条\n小红: @我 快看", "上报主会话的 raw 是这批消息的简洁拼接"
+
+
+@pytest.mark.asyncio
+async def test_a_silent_group_is_flushed_after_the_debounce_wait(tmp_path, monkeypatch):
+    """静默超过防抖时间（默认 20 秒）就冲刷：队列里攒着的 2 条打包成一条 group_batch，不必等满 5 条。"""
+    monkeypatch.delenv("HERMES_QQ_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("HERMES_QQ_BATCH_WAIT_S", raising=False)
+    now = [1000.0]
+    calls: list[dict] = []
+
+    def decide(event, recent):
+        calls.append(event)
+        return {"route": "ignore"}
+
+    daemon = _recording_daemon(tmp_path, decide, mono=lambda: now[0])
+    key = f"qq_group:{_GROUP}"
+    assert daemon._wait_timeout() == pytest.approx(daemon._heartbeat_s), "没有攒着的消息时只按心跳等待"
+    assert await daemon.handle(_group_event("第一条")) == "pending"
+    now[0] += 5
+    assert await daemon.handle(_group_event("第二条", sender_name="小红", user_id=8)) == "pending"
+    now[0] += 10  # 1015：最后一条 1005 到的，还剩 10 秒到期，比心跳（15 秒）短
+    assert daemon._wait_timeout() == pytest.approx(10.0), "等待上限取心跳与最早防抖到期时刻的较小者"
+    await daemon._flush_due()
+    assert calls == [] and len(daemon._pending[key]) == 2, "没到防抖时间不冲刷"
+    now[0] += 10.1
+    await daemon._flush_due()
+    assert len(calls) == 1 and len(calls[0]["meta"]["batch"]) == 2, "静默满 20 秒整批冲刷"
+    assert daemon._pending == {} and daemon._wait_timeout() == pytest.approx(daemon._heartbeat_s)
+
+
+@pytest.mark.asyncio
+async def test_the_run_loop_wakes_up_to_flush_a_silent_group(tmp_path, monkeypatch):
+    """群里不再有新消息时，主循环也要按防抖到期定时醒来冲刷批次，而不是等下一个心跳或下一条消息。"""
+    monkeypatch.setenv("HERMES_QQ_BATCH_WAIT_S", "0.05")
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "5")
+    calls: list[dict] = []
+
+    class _Adapter(_GroupAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.queue: asyncio.Queue = asyncio.Queue()
+            self.closed = False
+
+        async def next_event(self) -> dict:
+            return await self.queue.get()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    adapter = _Adapter()
+    daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=adapter,
+                           decide=lambda event, recent: calls.append(event) or {"route": "ignore"})
+    daemon._heartbeat_s = 30.0  # 心跳远长于防抖：只能靠防抖到点的定时唤醒冲刷
+    task = asyncio.get_running_loop().create_task(daemon.run())
+    try:
+        adapter.queue.put_nowait(_group_event("只有一条"))
+        await _until(lambda: len(calls) == 1, timeout=5)
+        assert calls[0]["text"] == "只有一条" and daemon._pending == {}
+    finally:
+        daemon.request_stop()
+        await asyncio.wait_for(task, 10)
+    assert adapter.closed
+
+
+@pytest.mark.asyncio
+async def test_group_context_keeps_forty_messages_and_trims_to_twenty_eight(tmp_path, monkeypatch):
+    """每个群的 messages 上限放宽到 40 条（约 20 轮 user/assistant）：不超 40 不裁，超过后一次裁到 28 条左右。"""
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
+    assert (GROUP_MESSAGES_LIMIT, GROUP_MESSAGES_KEEP) == (40, 28)
+    daemon = _recording_daemon(tmp_path, lambda event, recent: {"route": "ignore"})
+    key = f"qq_group:{_GROUP}"
+    for n in range(20):  # 20 轮 user+assistant 正好 40 条：一条不裁
+        await daemon.handle(_group_event(f"第{n}句"))
+    messages = daemon._messages[key]
+    assert len(messages) == 40
+    assert json.loads(messages[0]["content"])["text"] == "第0句"
+    assert json.loads(messages[-2]["content"])["text"] == "第19句"
+    await daemon.handle(_group_event("第20句"))  # 第 41 条：一次裁掉最早的 7 轮，降到 28 条
+    messages = daemon._messages[key]
+    assert len(messages) == 28 and len(messages) <= GROUP_MESSAGES_KEEP
+    assert [m["role"] for m in messages] == ["user", "assistant"] * 14
+    assert json.loads(messages[0]["content"])["text"] == "第7句", "最早的 7 轮被整轮裁掉"
+    assert json.loads(messages[-2]["content"])["text"] == "第20句"

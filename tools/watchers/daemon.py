@@ -24,6 +24,11 @@ QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最
 （只入历史、不触发模型调用），小模型返回的原始 JSON 判定作为紧随其后的 ``assistant`` 消息续接；超过上限时
 一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。QQ 私信与 tohka 频道仍用旧的近期对话
 记录格式（``self._history``），行为不变；不同群和私信之间不会串台。
+QQ 群消息按群攒批防抖（``self._pending``，每个 ``qq_group:<群号>`` 一个队列）：新消息先进该群队列，
+攒满 ``HERMES_QQ_BATCH_SIZE`` 条（默认 5）、静默超过 ``HERMES_QQ_BATCH_WAIT_S`` 秒（默认 20，由主循环
+定时唤醒冲刷）或有人 @ 十香（``mentions_bot``）时，立刻把整批打包成一条消息（单条按 group_msg JSON，
+多条按 ``{"type":"group_batch","group_id":...,"messages":[...]}``）交给小模型，整批只花一次调用；QQ 私聊
+和 tohka 频道不攒批，保持实时响应。只进队还没冲刷的群消息，``handle`` 返回 ``"pending"``。
 每条群消息（十香自己的发言除外）另追加一行到 ``<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log``
 （``HH:MM <昵称>：<正文>``，Asia/Shanghai 日期），供每日总结脚本读取；写失败静默跳过，绝不阻塞主循环。
 stderr 上的 daemon.log 只记录每个事件的来源、结果与耗时，不记事件原文。
@@ -55,8 +60,42 @@ _TOKEN_ENV = "TOHKA_MCP_TOKEN"
 
 # QQ 群会话的 messages 上限与裁剪水位：超过 LIMIT 条消息时一次性裁掉最早的若干完整轮次，降到 KEEP 条以下。
 # 批量裁剪（而不是每来一条裁一条）让剩余消息的前缀在多次调用间保持稳定，prompt cache 才能持续命中。
-GROUP_MESSAGES_LIMIT = 20
-GROUP_MESSAGES_KEEP = 12
+# 40 条 ≈ 20 轮 user/assistant（每轮一个群消息批次 + 一条判定），比旧上限 20 条多留一倍上下文。
+GROUP_MESSAGES_LIMIT = 40
+GROUP_MESSAGES_KEEP = 28
+
+# QQ 群攒批防抖：每个群一个 pending 队列，攒满 QQ_BATCH_SIZE 条、静默超过 QQ_BATCH_WAIT_S 秒或有人 @ 十香
+# 时冲刷成一条消息交给小模型。两个值都可用环境变量覆盖（便于调试与测试）。
+QQ_BATCH_SIZE = 5
+QQ_BATCH_WAIT_S = 20.0
+QQ_BATCH_SIZE_ENV = "HERMES_QQ_BATCH_SIZE"
+QQ_BATCH_WAIT_ENV = "HERMES_QQ_BATCH_WAIT_S"
+
+
+def qq_batch_size() -> int:
+    """每次冲刷前攒够多少条群消息（``HERMES_QQ_BATCH_SIZE``，默认 5）。
+
+    中文：每次调用都重新读环境变量；没配、不是整数或不是正数时用默认值 5，绝不因为配错就禁用攒批。
+    """
+    raw = os.environ.get(QQ_BATCH_SIZE_ENV, "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return QQ_BATCH_SIZE
+    return value if value > 0 else QQ_BATCH_SIZE
+
+
+def qq_batch_wait_s() -> float:
+    """最后一条新消息之后静默多久就冲刷该群队列（``HERMES_QQ_BATCH_WAIT_S``，默认 20 秒）。
+
+    中文：每次调用都重新读环境变量；没配、不是数字或为负数时用默认值 20.0；允许 0（到期立刻冲刷）。
+    """
+    raw = os.environ.get(QQ_BATCH_WAIT_ENV, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return QQ_BATCH_WAIT_S
+    return value if value >= 0 else QQ_BATCH_WAIT_S
 
 # QQ 群聊日志目录：<HERMES_HOME>/watchers/qq/group_logs/<群号>-YYYY-MM-DD.log，每行 ``HH:MM <昵称>：<正文>``。
 # daemon 收到群消息时顺手追加一行，供每日总结脚本（<HERMES_HOME>/scripts/qq_group_daily_summary.py）读取；
@@ -157,6 +196,10 @@ class WatcherDaemon:
         self._history: dict[str, list[dict[str, Any]]] = {}
         # QQ 群会话的多轮 messages（role/content），按 qq_group:<群号> 隔离，保持 system 之后的 user/assistant 续接。
         self._messages: dict[str, list[dict[str, str]]] = {}
+        # QQ 群攒批防抖：每个 qq_group:<群号> 一个待判定消息队列（self._pending），以及该队列最后一条新消息
+        # 到达时的单调时钟（self._pending_at，用来算静默时长、决定主循环下次唤醒的时刻）。
+        self._pending: dict[str, list[dict[str, Any]]] = {}
+        self._pending_at: dict[str, float] = {}
         # last_sent.json 同步状态：每个会话键已同步到的发送时间戳，以及不再回放的时间下限。
         self._self_synced: dict[str, float] = {}
         self._self_sync_floor = clock() - qq.SELF_ACTIVE_WINDOW_S
@@ -337,15 +380,112 @@ class WatcherDaemon:
                 else f"qq_group:{key}"
             self._append_self_message(session, text)
 
+    def _batch_event(self, key: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """把一批群消息折成交给 decide 的一个事件：单条就是原事件，多条合成带 ``meta.batch`` 的事件。
+
+        中文：单条时原样返回，reflex 仍按旧的单条 group_msg JSON 交给小模型（行为不变）；多条时合成一个
+        事件，``text`` 是 ``昵称: 正文`` 按行拼接的简洁原文（上报主会话的 raw 就用它），``meta.batch``
+        原样带着这批事件，reflex 据此打包成 group_batch JSON，并从这批里列出所有发言人写进 intent 前缀。
+        """
+        if len(events) == 1:
+            return events[0]
+        group_id = key.split(":", 1)[1] if ":" in key else ""
+        priorities: list[int] = []
+        for item in events:
+            try:
+                priorities.append(int(item.get("priority") or 0))
+            except (TypeError, ValueError):
+                priorities.append(0)
+        return {"source": "chat", "text": self._reflex.group_batch_raw(events),
+                "priority": max(priorities, default=0),
+                "meta": {"channel": self._reflex.QQ_CHANNEL, "group_id": group_id, "batch": list(events)}}
+
+    async def _flush_group(self, key: str, *, trigger: str = "") -> str:
+        """把该群 pending 队列打包成一条消息交给小模型判定并清空队列；返回 outcome（队列为空时返回 ``"pending"``）。
+
+        中文：攒批防抖的唯一冲刷点（满批、防抖到期、@ 十香、十香自己发言前都走这里）。要点：
+        - 整批只花一次小模型调用：单条按单条 group_msg JSON，多条打包成一条 group_batch JSON；
+        - 这批消息作为一条 user 消息追加进该群多轮 messages，判定结果作为 assistant 续接（历史不含当前批）；
+        - 结果分派与 ``handle`` 一致：ignore 丢弃、escalate 写 spool（``raw`` 是拼接好的原文）、
+          万一 decide 给了 reflex 应答也在频道呈现；
+        - 任何异常只计 failed 并记异常类型名，绝不抛出，也不影响后续事件。
+        """
+        events = self._pending.pop(key, None) or []
+        self._pending_at.pop(key, None)
+        if not events:
+            return "pending"
+        started = self._mono()
+        event = self._batch_event(key, events)
+        source = str(event.get("source") or "chat")
+        try:
+            # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
+            self._sync_self_messages()
+            self._messages_append(key, "user", self._reflex.group_turn_json(event))
+            history = list(self._messages.get(key, [])[:-1])
+            choice = await asyncio.to_thread(self._decide_fn, event, history)
+            self._append_group_assistant(key, choice)
+            if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
+                await self.adapter.present(choice["reply"], pet=False)
+                self.counters["reflex"] += 1
+                outcome = "reflex"
+            elif choice.get("route") == "ignore":
+                self.counters["ignored"] += 1
+                outcome = "ignored"
+            else:
+                self._spool.append_event(self.directory, {
+                    "intent": choice.get("intent") or f"{source} event",
+                    "context": choice.get("context") or "",
+                    "cue": choice.get("cue") or "",
+                    "raw": str(event.get("text") or "")})
+                self.counters["escalate"] += 1
+                outcome = "escalate"
+            self.last_error = None
+        except Exception as exc:
+            self.counters["failed"] += 1
+            self.last_error = type(exc).__name__
+            outcome = "failed"
+        self.handled.append({"source": source, "outcome": outcome, "count": len(events)})
+        del self.handled[:-50]
+        # 脱敏日志：只有来源、结果、批大小、触发原因、耗时和计数，没有事件文本。
+        _log(f"event source={source} outcome={outcome} batch={len(events)} trigger={trigger or 'auto'} "
+             f"in {self._mono() - started:.2f}s "
+             + " ".join(f"{name}={count}" for name, count in self.counters.items())
+             + (f" error={self.last_error}" if outcome == "failed" else ""))
+        return outcome
+
+    async def _flush_due(self) -> None:
+        """冲刷所有静默超过防抖时间的群队列（主循环定时唤醒、以及新群消息到来前都会调用）。"""
+        wait = qq_batch_wait_s()
+        now = self._mono()
+        due = [key for key, touched in list(self._pending_at.items()) if now - touched >= wait]
+        for key in due:
+            await self._flush_group(key, trigger="timeout")
+
+    def _wait_timeout(self) -> float:
+        """主循环下一轮 asyncio.wait 的等待上限：心跳周期与最早的防抖到期时刻取较小者。
+
+        中文：没有攒着的群消息时就是心跳间隔；有攒着的消息时最多等到最早那个群的防抖到期，
+        这样群里不再有新消息时，主循环也能按时醒来把批次冲刷掉，不必等下一条消息或下一个心跳。
+        """
+        timeout = self._heartbeat_s
+        if self._pending_at:
+            earliest = min(self._pending_at.values()) + qq_batch_wait_s()
+            timeout = min(timeout, max(0.0, earliest - self._mono()))
+        return timeout
+
     async def handle(self, event: dict[str, Any]) -> str:
-        """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"``, ``"self"`` or ``"failed"``:
+        """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"``, ``"pending"``, ``"self"`` or ``"failed"``:
         never raises.
 
         中文：处理单个事件并返回结果类型，绝不抛异常。要点：
         - decide 是同步的小模型调用，所以放到工作线程里执行，避免阻塞事件循环；
+        - QQ 群消息（user/chat）不立刻判定，而是先写进该群 pending 队列：攒满 ``HERMES_QQ_BATCH_SIZE`` 条、
+          静默超过 ``HERMES_QQ_BATCH_WAIT_S`` 秒（主循环定时冲刷）或有人 @ 十香 时，由 ``_flush_group``
+          整批交给小模型；只进队、还没冲刷的消息返回 ``"pending"``；QQ 私聊与 tohka 频道不攒批，保持实时；
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
           route == "ignore" 时静默丢弃（如 QQ 群友之间的闲聊），其余一律写入 spool 上报主会话；
-        - 来源为 self（十香自己发出的消息）时只记进历史，绝不调用 decide，免得自己回复自己；
+        - 来源为 self（十香自己发出的消息）时只记进历史，绝不调用 decide，免得自己回复自己；群里还有攒着
+          的消息时先冲刷它们，保证十香的话排在这些群消息之后；
         - 来源为 error 的上报要撤下“思考中”姿势，因为频道上没有人会去应答一条错误；
         - 一条事件处理完后写一行脱敏日志。
         """
@@ -355,27 +495,43 @@ class WatcherDaemon:
         self.last_event_at = self._clock()
         key = self._session_key(event)  # 该事件所属会话的历史键，决定带哪一段近期对话给小模型
         is_group = self._is_group_key(key)  # QQ 群会话走多轮 messages 续接，其它频道保持旧历史
+        raw_meta = event.get("meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         if source == self._qq.SELF_SOURCE:
             # 十香自己发的消息（回显）：只进该会话的历史，不判定、不上报、不在频道应答。
+            # 群里还有攒着的消息时先冲刷，保证时间顺序：群友的话在前、十香的话在后。
+            if is_group and self._pending.get(key):
+                await self._flush_group(key, trigger="self")
             self._append_self_message(key, event.get("text"))
             self.handled.append({"source": source, "outcome": "self"})
             del self.handled[:-50]
             _log(f"event source=self outcome=self in {self._mono() - started:.2f}s "
                  + " ".join(f"{name}={count}" for name, count in self.counters.items()))
             return "self"
-        # 群消息先记一行群聊日志（与是否上报无关，被忽略的闲聊也要进每日总结）；写失败在函数内静默吞掉。
         if is_group and source in ("user", "chat"):
-            raw_meta = event.get("meta")
-            group_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-            append_group_log(group_meta.get("group_id"), event.get("text"),
-                             sender=group_meta.get("sender_name") or group_meta.get("user_id"), now=self._clock())
+            # 群消息先记一行群聊日志（与是否上报无关，被忽略的闲聊也要进每日总结）；写失败在函数内静默吞掉。
+            append_group_log(meta.get("group_id"), event.get("text"),
+                             sender=meta.get("sender_name") or meta.get("user_id"), now=self._clock())
+            # 先把已经静默超过防抖时间的队列冲刷掉（这条新消息不并入过期的批次）。
+            await self._flush_due()
+            self._pending.setdefault(key, []).append(event)
+            self._pending_at[key] = self._mono()
+            mentions = bool(meta.get("mentions_bot"))
+            if mentions or len(self._pending[key]) >= qq_batch_size():
+                # 满批或有人 @ 十香：立刻连同当前队列一起冲刷，不干等防抖时间。
+                return await self._flush_group(key, trigger="mention" if mentions else "size")
+            self.handled.append({"source": source, "outcome": "pending"})
+            del self.handled[:-50]
+            _log(f"event source={source} outcome=pending queued={len(self._pending[key])} "
+                 f"in {self._mono() - started:.2f}s "
+                 + " ".join(f"{name}={count}" for name, count in self.counters.items()))
+            return "pending"
         try:
             # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
             self._sync_self_messages()
             if is_group:
-                # 当前群消息先作为 user JSON 入栈；传给 decide 的是此前历史（不含当前条），
-                # reflex 会拼上固定 system 和当前 user，返回后把原始判定作为 assistant 续接。
-                self._messages_append(key, "user", self._reflex.group_message_json(event))
+                # 非 user/chat 的群会话事件（异常兜底）：照旧作为一条 user JSON 入栈再判定。
+                self._messages_append(key, "user", self._reflex.group_turn_json(event))
                 history = list(self._messages.get(key, [])[:-1])
                 choice = await asyncio.to_thread(self._decide_fn, event, history)
                 self._append_group_assistant(key, choice)
@@ -437,12 +593,14 @@ class WatcherDaemon:
             pass  # an unwritable state directory costs the status line, not the daemon
 
     async def run(self) -> None:
-        """主循环：反复“等事件或停止信号，最多等一个心跳周期”。
+        """主循环：反复“等事件或停止信号，最多等到心跳或最早的防抖到期”。
 
         取事件的任务 pending 只创建一次，并跨心跳周期一直保留：每轮用 asyncio.wait 让它和
         “停止标志”赛跑，停止立即生效；到了心跳时间仍没有事件，只写一次心跳并继续等，
         不取消 pending——以前每个心跳周期都会取消并重建这个任务，取消若恰好落在适配器
         “已经取到一帧、还没来得及返回”的间隙，这一帧就丢了。
+        等待上限取心跳周期与最早的群消息防抖到期时刻的较小值：群里静默到点即使没有新事件，
+        主循环也会醒来冲刷该群的 pending 批次。
         取事件抛异常则计数、写心跳、退避 FAILURE_SLEEP_S 后重新取；停止时才取消 pending。
         无论正常结束还是异常退出，都会关闭适配器并写出 state: stopped。
         """
@@ -462,12 +620,13 @@ class WatcherDaemon:
                     pending = asyncio.ensure_future(self.adapter.next_event())
                 stopping = asyncio.ensure_future(self._stopping.wait())
                 try:
-                    done, _ = await asyncio.wait({pending, stopping}, timeout=self._heartbeat_s,
+                    done, _ = await asyncio.wait({pending, stopping}, timeout=self._wait_timeout(),
                                                 return_when=asyncio.FIRST_COMPLETED)
-                    # 这一轮没有拿到事件：要么该停止了，要么只是到了心跳时间（pending 原样保留）。
+                    # 这一轮没有拿到事件：要么该停止了，要么到了心跳/防抖时间（pending 原样保留）。
                     if pending not in done:
                         if stopping in done:
                             break
+                        await self._flush_due()  # 群消息静默到点：主循环定时唤醒把批次冲刷掉
                         self._beat()  # nothing arrived for a heartbeat interval: still alive
                         continue
                 finally:

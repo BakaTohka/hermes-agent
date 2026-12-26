@@ -41,7 +41,8 @@ QQ 私信（``meta.channel == "qq_private"``）不经小模型：每一条都上
 - 没有周期同步摘要：本地应答过的回合不打扰主会话，需要主会话知道的事每条都单独上报一行。
 - 每次调用都是独立请求：系统提示 + 当前事件 + 同一会话最近 RECENT_LINES 条对话（daemon 按会话分别保存），
   不累积历史，所以调用成本不随 daemon 运行时长增长。QQ 群例外：静态判定规则固定在 system prompt，
-  daemon 按群维护多轮 user/assistant messages 续接（每条消息是 OneBot 结构化精简 JSON），前缀尽量稳定以保 prompt cache。
+  daemon 按群维护多轮 user/assistant messages 续接（每条消息是 OneBot 结构化精简 JSON），前缀尽量稳定以保 prompt cache；
+  daemon 还会把同一群连着来的几条消息攒成一批（``group_batch`` JSON）交给这里，整批只花一次小模型调用。
 - QQ 上报的 intent 只写发送者和会话标识（群：昵称(QQ号) [group:群号]，Koishi 本人写成 Koishi(昵称,QQ号)；
   私信：昵称 (private:QQ号)），原话在 raw 里，context 留空或不写套话。
 - QQ 群里没有任何跳过小模型的硬规则；@ 十香、Koishi 本人（``QQ_OWNER_ID``，默认 3296434703）的发言和十香
@@ -385,7 +386,12 @@ GROUP_SYSTEM_PROMPT = (
     "mentions_bot 为 true 表示这条消息 @ 了十香；"
     "{\"type\":\"self_sent\",\"group_id\":\"<群号>\",\"sender\":\"十香\",\"text\":\"<原话>\"} 表示十香自己刚才在群里说过的话。"
     "如果事件里带 recent_self_msg，那是十香 15 分钟内刚在群里发过的言（含距今分钟数）。"
-    "assistant 消息是此前对相应群消息的判定结果。\n"
+    "为了省调用，连着来的几条群消息会攒成一批，打包成一条 {\"type\":\"group_batch\",\"group_id\":\"<群号>\","
+    "\"messages\":[<按时间先后排列的若干条 group_msg>]} 作为一条 user 消息发给你："
+    "每条 user 消息要么是单条事件（group_msg / self_sent），要么是这种 group_batch。"
+    "遇到 group_batch 时把 messages 里所有消息当作一个整体判断：只要其中任意一条够得上上报就 escalate，"
+    "intent 和 context 写清是哪位群友、说了什么；整批都只是无关闲聊才 ignore。\n"
+    "assistant 消息是此前对相应 user 消息（单条或整批）的判定结果。\n"
     "应当上报（escalate）：有人 @ 十香或提到她（mentions_bot 为 true 时通常如此，除非明显是无关的测试或刷屏）；"
     "Koishi 本人在叫十香、跟她说话或聊与她相关的话题；"
     "十香刚才在群里说过话时，这条消息是在接她的话、回应她或与那句话有关；"
@@ -510,6 +516,57 @@ def group_message_json(event: dict[str, Any]) -> str:
     return json.dumps(group_message_payload(event), ensure_ascii=False, separators=(",", ":"))
 
 
+def group_batch_payload(group_id: Any, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """一批群消息的结构化 JSON：``{"type":"group_batch","group_id":...,"messages":[<group_msg>...]}``。
+
+    中文：daemon 攒批防抖后把同一群连续几条消息合成一条 user 消息交给小模型，整批只花一次调用；
+    messages 按时间先后排列，每条仍是一条精简的 group_msg（含发送者、是否 Koishi、是否 @ 十香）。
+    """
+    return {"type": "group_batch", "group_id": _clean(group_id, 20),
+            "messages": [group_message_payload(item) for item in events if isinstance(item, dict)]}
+
+
+def group_batch_json(group_id: Any, events: list[dict[str, Any]]) -> str:
+    """一批群消息的一行精简 JSON（无多余空格，字节稳定），作为该群会话的一条 user 消息。"""
+    return json.dumps(group_batch_payload(group_id, events), ensure_ascii=False, separators=(",", ":"))
+
+
+def group_batch_raw(events: list[dict[str, Any]]) -> str:
+    """一批群消息的简洁原文拼接：每条一行 ``昵称: 正文``（没有昵称时用 QQ 号，空正文跳过）。
+
+    中文：上报主会话的 ``raw`` 与批量事件的 ``text`` 都用它——主会话看到的仍是群友原话，
+    只是多条按行拼在一起，不会丢发送者。
+    """
+    lines: list[str] = []
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        text = _clean(item.get("text"), 400)
+        if not text:
+            continue
+        raw_meta = item.get("meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        name = _clean(meta.get("sender_name") or meta.get("user_id"), 40)
+        lines.append(f"{name}: {text}" if name else text)
+    return "\n".join(lines)
+
+
+def is_group_batch(event: dict[str, Any]) -> bool:
+    """该事件是不是 daemon 攒批后合成的批量事件（``meta.batch`` 是非空列表）。"""
+    raw_meta = event.get("meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    return isinstance(meta.get("batch"), list) and bool(meta.get("batch"))
+
+
+def group_turn_json(event: dict[str, Any]) -> str:
+    """一条群会话 user 消息的内容：批量事件打包成 group_batch JSON，否则就是单条 group_msg JSON。"""
+    if is_group_batch(event):
+        raw_meta = event.get("meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        return group_batch_json(meta.get("group_id"), meta.get("batch") or [])
+    return group_message_json(event)
+
+
 def self_sent_payload(group_id: Any, text: Any, sender: str = "十香") -> dict[str, Any]:
     """十香自己发出的一句话的 JSON 结构（type=self_sent），只进会话历史，不触发模型调用。"""
     return {"type": "self_sent", "group_id": _clean(group_id, 20), "sender": sender, "text": _clean(text, 200)}
@@ -526,7 +583,8 @@ def _group_request(event: dict[str, Any], history: list[dict[str, Any]],
 
     中文：system 永远只用 GROUP_SYSTEM_PROMPT（字节稳定，保 prompt cache）；history 来自 daemon 按群
     维护的 messages 列表，只接受 role 为 user/assistant 且 content 是字符串的条目，防止历史里混入
-    别的 system 覆盖固定提示；当前群消息始终作为最后一条 user 追加。
+    别的 system 覆盖固定提示；当前群消息始终作为最后一条 user 追加——单条是 group_msg JSON，
+    daemon 攒批后合成的批量事件是 group_batch JSON。
     """
     messages: list[dict[str, str]] = [{"role": "system", "content": GROUP_SYSTEM_PROMPT}]
     for item in history or []:
@@ -536,7 +594,7 @@ def _group_request(event: dict[str, Any], history: list[dict[str, Any]],
         content = item.get("content")
         if role in ("user", "assistant") and isinstance(content, str):
             messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": group_message_json(event)})
+    messages.append({"role": "user", "content": group_turn_json(event)})
     return complete(messages)
 
 
@@ -569,14 +627,36 @@ def _decide_group_chat(event: dict[str, Any], history: list[dict[str, Any]],
       它结合会话历史、``recent_self_msg``、``mentions_bot`` 和 ``Koishi(昵称,QQ号)`` 身份判断：
       被点名、接十香的话、在找 Koishi、Koishi 在叫十香或聊相关话题就上报，话题已经明显偏离成与十香无关的
       闲聊就忽略；
+    - daemon 攒批后的批量事件（``meta.batch`` 是这批原始群消息）打包成一条 group_batch JSON 作为 user 消息；
+      intent 前缀列出这批里的发言人（一人直接写、两人用顿号、更多人写“某某 等 N 人”），回落到原文时用
+      拼接好的整批原文；
     - 小模型答“ignore”才忽略；
     - 调用失败、应答读不懂、或者答的是别的东西（比如一段台词），一律按原文上报——宁可多报，不吞消息；
     - 有效判定把模型原始 JSON 对象放在 ``model_answer`` 里，daemon 会把它原样作为 assistant 消息续接。
     """
     raw_meta = event.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-    speaker = qq_speaker(meta, "群友")
-    where = f" [group:{_clean(meta.get('group_id'), 20)}]" if _clean(meta.get("group_id"), 20) else ""
+    group_id = _clean(meta.get("group_id"), 20)
+    where = f" [group:{group_id}]" if group_id else ""
+    batch = meta.get("batch") if isinstance(meta.get("batch"), list) else None
+    if batch:
+        # 批量消息：发言人列出这批里出现的所有人（超过两位写“某某 等 N 人”），intent 前缀仍标明群号。
+        speakers: list[str] = []
+        for item in batch:
+            item_meta = item.get("meta") if isinstance(item, dict) and isinstance(item.get("meta"), dict) else {}
+            who = qq_speaker(item_meta, "群友")
+            if who and who not in speakers:
+                speakers.append(who)
+        if len(speakers) == 1:
+            speaker = speakers[0]
+        elif len(speakers) == 2:
+            speaker = "、".join(speakers)
+        elif speakers:
+            speaker = f"{speakers[0]} 等 {len(speakers)} 人"
+        else:
+            speaker = "群友"
+    else:
+        speaker = qq_speaker(meta, "群友")
     prefix = f"QQ群 {speaker}{where}"
     text = _clean(event.get("text"), 200)
     answer: Any = None
