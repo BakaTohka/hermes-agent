@@ -62,6 +62,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 # 解析 delegation 路由时使用的任务描述提示。
@@ -365,6 +366,36 @@ def is_state_change(text: Any) -> bool:
 # QQ 群聊的频道标记（tools/watchers/qq.py 把它写在事件的 meta.channel 里）。
 QQ_CHANNEL = "qq_group"
 
+# 消息 JSON 的 time 字段固定用北京时间（Asia/Shanghai，固定 UTC+8，不依赖系统 tzdata）。
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def message_time(meta: dict[str, Any], fallback: float | None = None) -> str:
+    """这条消息固定不变的 ``HH:MM``（Asia/Shanghai）：由事件时间戳生成，不随当前时间改写。
+
+    中文：优先用 meta 里的 ``timestamp``（OneBot 消息帧的 time，epoch 秒；也接受已经格式化好的
+    HH:MM 字符串），缺失或非法时退回 fallback / 当前时间。只在消息入历史时算一次并写进 JSON，
+    之后原样复用，保证 prompt cache 前缀稳定（不写“几分钟前”这种每轮会变的内容）。
+    """
+    raw = meta.get("timestamp") if isinstance(meta, dict) and meta.get("timestamp") is not None else (
+        meta.get("time") if isinstance(meta, dict) else None)
+    if isinstance(raw, str):
+        match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", raw)
+        if match:
+            hour, minute = int(match.group(1)), int(match.group(2))
+            if 0 <= hour < 24 and 0 <= minute < 60:
+                return f"{hour:02d}:{minute:02d}"
+    if raw is None:
+        value = time.time() if fallback is None else fallback
+    else:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = time.time() if fallback is None else fallback
+    if value <= 0:
+        value = time.time() if fallback is None else fallback
+    return datetime.fromtimestamp(value, SHANGHAI_TZ).strftime("%H:%M")
+
 # QQ 群小模型的固定系统提示：字节稳定（不含发送者、群号、历史等每轮变化的内容），放在 messages[0]，
 # 让上游的 prompt cache 能命中前缀。动态信息（每条群消息、十香自己发的话、历史判定）都在后续 messages 里。
 # 只允许“忽略”或“上报”两种应答，不提供任何由反射层作答的格式——提示词里不出现台词格式，小模型就没有可照抄的
@@ -381,10 +412,11 @@ GROUP_SYSTEM_PROMPT = (
     "群里有其他群友，也有 Koishi 本人（QQ 号 3296434703，群昵称 C1all0）："
     "消息里 sender 标成 Koishi(...) 或 is_owner 为 true 的就是 Koishi 本人，其余都是其他群友。\n"
     "每条 user 消息都是一个精简 JSON 事件："
-    "{\"type\":\"group_msg\",\"group_id\":\"<群号>\",\"user_id\":\"<QQ号>\",\"sender\":\"<昵称(QQ号)>\","
+    "{\"type\":\"group_msg\",\"group_id\":\"<群号>\",\"time\":\"<HH:MM>\",\"user_id\":\"<QQ号>\",\"sender\":\"<昵称(QQ号)>\","
     "\"is_owner\":false,\"mentions_bot\":false,\"text\":\"<原话>\"} 表示一条群消息，"
     "mentions_bot 为 true 表示这条消息 @ 了十香；"
-    "{\"type\":\"self_sent\",\"group_id\":\"<群号>\",\"sender\":\"十香\",\"text\":\"<原话>\"} 表示十香自己刚才在群里说过的话。"
+    "{\"type\":\"self_sent\",\"group_id\":\"<群号>\",\"time\":\"<HH:MM>\",\"sender\":\"十香\",\"text\":\"<原话>\"} 表示十香自己刚才在群里说过的话。"
+    "time 是这条消息当天的北京时间（Asia/Shanghai）HH:MM，固定不变，可用来判断消息先后和时间间隔。"
     "如果事件里带 recent_self_msg，那是十香 15 分钟内刚在群里发过的言（含距今分钟数）。"
     "为了省调用，连着来的几条群消息会攒成一批，打包成一条 {\"type\":\"group_batch\",\"group_id\":\"<群号>\","
     "\"messages\":[<按时间先后排列的若干条 group_msg>]} 作为一条 user 消息发给你："
@@ -484,15 +516,17 @@ def is_private_chat(event: dict[str, Any]) -> bool:
 def group_message_payload(event: dict[str, Any]) -> dict[str, Any]:
     """一条 QQ 群消息的精简 JSON 结构（复用 OneBot 11 字段），作为多轮 messages 里的 user 内容。
 
-    中文：字段固定为 type/group_id/user_id/sender/is_owner/mentions_bot/text；sender 用 qq_speaker
-    （Koishi 本人写成 ``Koishi(昵称,QQ号)``），is_owner 明确标出他。meta 带 ``recent_self_msg``
-    （15 分钟活跃窗口）时附带十香刚说过的那句话与距今分钟数，其余动态内容都不进 system prompt。
+    中文：字段固定为 type/group_id/time/user_id/sender/is_owner/mentions_bot/text；sender 用 qq_speaker
+    （Koishi 本人写成 ``Koishi(昵称,QQ号)``），is_owner 明确标出他。time 是由事件时间戳生成的固定
+    ``HH:MM``（Asia/Shanghai），消息入历史后不再改写。meta 带 ``recent_self_msg``（15 分钟活跃窗口）
+    时附带十香刚说过的那句话与距今分钟数，其余动态内容都不进 system prompt。
     """
     raw_meta = event.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     payload: dict[str, Any] = {
         "type": "group_msg",
         "group_id": _clean(meta.get("group_id"), 20),
+        "time": message_time(meta),
         "user_id": _clean(meta.get("user_id"), 20),
         "sender": qq_speaker(meta, "群友"),
         "is_owner": is_owner(meta),
@@ -567,14 +601,19 @@ def group_turn_json(event: dict[str, Any]) -> str:
     return group_message_json(event)
 
 
-def self_sent_payload(group_id: Any, text: Any, sender: str = "十香") -> dict[str, Any]:
-    """十香自己发出的一句话的 JSON 结构（type=self_sent），只进会话历史，不触发模型调用。"""
-    return {"type": "self_sent", "group_id": _clean(group_id, 20), "sender": sender, "text": _clean(text, 200)}
+def self_sent_payload(group_id: Any, text: Any, sender: str = "十香", timestamp: Any = None) -> dict[str, Any]:
+    """十香自己发出的一句话的 JSON 结构（type=self_sent），只进会话历史，不触发模型调用。
+
+    中文：time 同样是由发送时间戳生成的固定 ``HH:MM``（Asia/Shanghai）；没传 timestamp 时取当前时间，
+    之后随消息内容一起固定下来，不动态改写。
+    """
+    return {"type": "self_sent", "group_id": _clean(group_id, 20), "time": message_time({"timestamp": timestamp}),
+            "sender": sender, "text": _clean(text, 200)}
 
 
-def self_sent_json(group_id: Any, text: Any, sender: str = "十香") -> str:
+def self_sent_json(group_id: Any, text: Any, sender: str = "十香", timestamp: Any = None) -> str:
     """十香自己发言的一行精简 JSON，追加到该群会话的 messages 历史。"""
-    return json.dumps(self_sent_payload(group_id, text, sender), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(self_sent_payload(group_id, text, sender, timestamp), ensure_ascii=False, separators=(",", ":"))
 
 
 def _group_request(event: dict[str, Any], history: list[dict[str, Any]],

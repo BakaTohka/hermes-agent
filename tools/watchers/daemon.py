@@ -22,7 +22,10 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最近 ``GROUP_MESSAGES_LIMIT`` 条消息以内）：
 每条群消息是一条精简 JSON 的 ``user`` 消息，十香自己发出的话是 ``{"type":"self_sent",...}`` 的 ``user`` 消息
 （只入历史、不触发模型调用），小模型返回的原始 JSON 判定作为紧随其后的 ``assistant`` 消息续接；超过上限时
-一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。QQ 私信与 tohka 频道仍用旧的近期对话
+一次裁掉最早的若干完整轮次，保持前缀尽量稳定以便 prompt cache 命中。某个 ``qq_group:<群号>`` 首次收到群消息
+且它的 ``messages`` 还是空的时候，懒加载一次只读的 ``get_group_msg_history``（最近 ``GROUP_HISTORY_COUNT`` 条，
+默认 12）作为初始上下文：每条按精简 OneBot JSON（带固定 ``"time":"HH:MM"``）写成 ``user`` 消息，排除当前
+这条新消息防重；每群只尝试一次（失败静默跳过），绝不阻塞启动或影响当前消息。QQ 私信与 tohka 频道仍用旧的近期对话
 记录格式（``self._history``），行为不变；不同群和私信之间不会串台。
 QQ 群消息按群攒批防抖（``self._pending``，每个 ``qq_group:<群号>`` 一个队列）：新消息先进该群队列并重置
 该群的最后消息时间（等一段静默期、没人再接新消息时才统一冲刷，不半截抢话）；静默超过
@@ -66,6 +69,11 @@ _TOKEN_ENV = "TOHKA_MCP_TOKEN"
 # 40 条 ≈ 20 轮 user/assistant（每轮一个群消息批次 + 一条判定），比旧上限 20 条多留一倍上下文。
 GROUP_MESSAGES_LIMIT = 40
 GROUP_MESSAGES_KEEP = 28
+
+# 群会话首次收到消息时懒加载的最近历史条数（10–15 条区间，默认 12）；只读调用失败静默跳过。
+GROUP_HISTORY_COUNT = 12
+# 懒加载整体最多等这么久（秒）：历史接口再慢也不能拖住第一条群消息，超时就当没有历史。
+GROUP_HISTORY_TIMEOUT_S = 8.0
 
 # QQ 群攒批防抖：每个群一个 pending 队列，攒满 QQ_BATCH_SIZE 条（硬上限）或静默超过等待时间时
 # 冲刷成一条消息交给小模型。普通群聊等 QQ_BATCH_WAIT_S 秒；批里含 @ 十香 时改用短静默等待
@@ -216,6 +224,8 @@ class WatcherDaemon:
         self._history: dict[str, list[dict[str, Any]]] = {}
         # QQ 群会话的多轮 messages（role/content），按 qq_group:<群号> 隔离，保持 system 之后的 user/assistant 续接。
         self._messages: dict[str, list[dict[str, str]]] = {}
+        # 已经尝试过懒加载群历史的会话键（qq_group:<群号>）：每群只拉一次，失败也不反复重试。
+        self._group_history_loaded: set[str] = set()
         # QQ 群攒批防抖：每个 qq_group:<群号> 一个待判定消息队列（self._pending），以及该队列最后一条新消息
         # 到达时的单调时钟（self._pending_at，用来算静默时长、决定主循环下次唤醒的时刻）。
         # self._pending_mention 记录当前批里含 @ 十香 的群：它们的静默等待改用较短的 mention 等待。
@@ -329,26 +339,32 @@ class WatcherDaemon:
         if len(messages) > GROUP_MESSAGES_LIMIT:
             self._trim_group_messages(messages)
 
-    def _append_group_self(self, key: str, text: Any) -> None:
+    def _append_group_self(self, key: str, text: Any, timestamp: Any = None) -> None:
         """把十香自己在群里说的一句话以 ``{"type":"self_sent",...}`` 的 user JSON 追加进该群 messages。
 
-        中文：回显和 last_sent 同步可能各报一次同一句话，末尾已经是一模一样的 self_sent 时跳过；
-        空文本跳过。只写 messages，不触发 decide、不计数、不写 spool。
+        中文：回显和 last_sent 同步可能各报一次同一句话（两者时间戳可能略有差异），末尾已经是一条
+        同文本的 self_sent 时跳过（按解析后的 type/text 比较，不因 time 字段不同而重复）；空文本跳过。
+        timestamp 用来生成固定的 time=HH:MM；只写 messages，不触发 decide、不计数、不写 spool。
         """
         text = " ".join(str(text or "").split())[:200]
         if not text:
             return
         group_id = key.split(":", 1)[1] if ":" in key else ""
-        content = self._reflex.self_sent_json(group_id, text, sender=self._qq.SELF_NAME)
+        content = self._reflex.self_sent_json(group_id, text, sender=self._qq.SELF_NAME, timestamp=timestamp)
         messages = self._messages.get(key) or []
-        if messages and messages[-1].get("role") == "user" and messages[-1].get("content") == content:
-            return
+        if messages and messages[-1].get("role") == "user":
+            try:
+                last = json.loads(messages[-1].get("content") or "")
+            except (TypeError, ValueError):
+                last = None
+            if isinstance(last, dict) and last.get("type") == "self_sent" and last.get("text") == text:
+                return
         self._messages_append(key, "user", content)
 
-    def _append_self_message(self, session: str, text: Any) -> None:
+    def _append_self_message(self, session: str, text: Any, timestamp: Any = None) -> None:
         """按会话类型记录十香自己的发言：群聊进多轮 messages，私聊/其它频道保持旧的 [十香] 历史。"""
         if self._is_group_key(session):
-            self._append_group_self(session, text)
+            self._append_group_self(session, text, timestamp=timestamp)
         else:
             self._history_push_self(session, text)
 
@@ -371,6 +387,68 @@ class WatcherDaemon:
             else:
                 return
         self._messages_append(key, "assistant", json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
+
+    async def _load_group_history(self, key: str, group_id: Any, current_event: dict[str, Any]) -> None:
+        """首次收到某个群的消息时，懒加载一次该群最近历史作为初始上下文。
+
+        中文：只在 ``qq_group:<群号>`` 第一次收到群消息时尝试（记在 ``_group_history_loaded``，之后不再
+        拉取）；如果该群 messages 已经非空（例如十香先发过话）则跳过。通过适配器的只读方法
+        ``fetch_recent_group_history``（没有则用 qq 模块函数）拉最近 ``GROUP_HISTORY_COUNT`` 条，经
+        ``qq.history_event`` 转成事件后用 reflex 的精简 JSON（带固定 time=HH:MM）逐条追加为 user 消息；
+        当前这条新消息按 message_id（以及时间戳+发送者+文本）排除，避免与随后入栈的当前消息重复。
+        任何拉取或转换失败都静默跳过，绝不影响当前消息的处理。
+        """
+        if key in self._group_history_loaded:
+            return
+        self._group_history_loaded.add(key)
+        if self._messages.get(key):
+            return
+        try:
+            group = int(group_id)
+        except (TypeError, ValueError):
+            return
+        fetcher = getattr(self.adapter, "fetch_recent_group_history", None)
+        if not callable(fetcher):
+            fetcher = self._qq.fetch_recent_group_history
+        try:
+            frames = await asyncio.wait_for(asyncio.to_thread(fetcher, group, GROUP_HISTORY_COUNT),
+                                            timeout=GROUP_HISTORY_TIMEOUT_S)
+        except Exception:
+            return
+        if not isinstance(frames, list) or not frames:
+            return
+        self_id = int(getattr(self.adapter, "_self_id", 0) or 0)
+        raw_meta = current_event.get("meta")
+        current_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        current_id = current_meta.get("message_id")
+        current_ts = current_meta.get("timestamp")
+        current_user = current_meta.get("user_id")
+        current_text = str(current_event.get("text") or "")
+        for frame in frames:
+            # 兼容直接返回已归一化事件（source/text/meta）的替身实现；默认按原始 OneBot 消息转换。
+            if (isinstance(frame, dict) and frame.get("source") in ("chat", self._qq.SELF_SOURCE)
+                    and isinstance(frame.get("meta"), dict) and "text" in frame):
+                item = frame
+            else:
+                try:
+                    item = self._qq.history_event(frame, group, self_id)
+                except Exception:
+                    continue
+            if not isinstance(item, dict):
+                continue
+            item_meta = item.get("meta")
+            meta: dict[str, Any] = item_meta if isinstance(item_meta, dict) else {}
+            if current_id is not None and meta.get("message_id") == current_id:
+                continue
+            if (current_ts is not None and meta.get("timestamp") == current_ts
+                    and meta.get("user_id") == current_user and str(item.get("text") or "") == current_text):
+                continue
+            if item.get("source") == self._qq.SELF_SOURCE:
+                content = self._reflex.self_sent_json(group, item.get("text"), sender=self._qq.SELF_NAME,
+                                                      timestamp=meta.get("timestamp"))
+            else:
+                content = self._reflex.group_message_json(item)
+            self._messages_append(key, "user", content)
 
     def _sync_self_messages(self, now: float | None = None) -> None:
         """把 ``last_sent.json`` 里十香刚发出去的话补进对应会话的历史。
@@ -400,7 +478,7 @@ class WatcherDaemon:
             self._self_synced[str(key)] = ts
             session = f"qq_private:{str(key).split(':', 1)[1]}" if str(key).startswith("private:") \
                 else f"qq_group:{key}"
-            self._append_self_message(session, text)
+            self._append_self_message(session, text, timestamp=ts)
 
     def _batch_event(self, key: str, events: list[dict[str, Any]]) -> dict[str, Any]:
         """把一批群消息折成交给 decide 的一个事件：单条就是原事件，多条合成带 ``meta.batch`` 的事件。
@@ -540,13 +618,15 @@ class WatcherDaemon:
             # 群里还有攒着的消息时先冲刷，保证时间顺序：群友的话在前、十香的话在后。
             if is_group and self._pending.get(key):
                 await self._flush_group(key, trigger="self")
-            self._append_self_message(key, event.get("text"))
+            self._append_self_message(key, event.get("text"), timestamp=meta.get("timestamp"))
             self.handled.append({"source": source, "outcome": "self"})
             del self.handled[:-50]
             _log(f"event source=self outcome=self in {self._mono() - started:.2f}s "
                  + " ".join(f"{name}={count}" for name, count in self.counters.items()))
             return "self"
         if is_group and source in ("user", "chat"):
+            # 首次收到这个群的消息且 messages 还空：懒加载最近群历史作为初始上下文（每群只试一次，失败静默）。
+            await self._load_group_history(key, meta.get("group_id"), event)
             # 群消息先记一行群聊日志（与是否上报无关，被忽略的闲聊也要进每日总结）；写失败在函数内静默吞掉。
             append_group_log(meta.get("group_id"), event.get("text"),
                              sender=meta.get("sender_name") or meta.get("user_id"), now=self._clock())

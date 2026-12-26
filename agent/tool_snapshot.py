@@ -207,12 +207,31 @@ def reprobe_tool_availability() -> None:
 
 
 def tool_pin_version() -> str:
-    """The code identity a tools[] pin was built by (checkout/build sha, else the release version).
-    Cached per process: an updated checkout only reaches a process through a restart."""
-    from hermes_cli import __version__
-    from hermes_cli.build_info import get_code_identity
-    identity = get_code_identity()
-    return identity.get("sha") or identity.get("version") or __version__
+    """The code identity a tools[] pin was built by (real commit sha, else the release version).
+
+    中文：优先从 ``hermes_cli.version_info.get_code_identity`` 取真实 commit sha（安装戳或仓库
+    ``git rev-parse HEAD``，由 version_info 按进程缓存）；取不到再退回其中的版本号 / 包版本。
+    不再走 ``hermes_cli.build_info`` 的空壳实现（它永远返回 None，会让 pin 退化成固定版本号，
+    同版本内改工具 schema 也被旧 pin 冻住）。任何异常都静默回退到包版本。
+    """
+    fallback: str | None = None
+    try:
+        from hermes_cli import __version__ as package_version
+        fallback = str(package_version) if package_version else None
+    except Exception:
+        fallback = None
+    try:
+        from hermes_cli.version_info import get_code_identity
+        identity = get_code_identity() or {}
+        sha = identity.get("sha") or identity.get("short_sha")
+        if sha:
+            return str(sha)
+        version = identity.get("version")
+        if version and str(version) != "unknown":
+            return str(version)
+    except Exception:
+        pass
+    return fallback or "unknown"
 
 
 def persist_agent_tool_names(agent) -> None:

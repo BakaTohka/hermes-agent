@@ -58,6 +58,9 @@ layer escalates them without asking the small model.
   时不拦截），再用一条短连接发送，成功后把这句话原子写入 ``last_sent.json``，开启 15 分钟活跃窗口。
 - 连接后先调用一次只读的 ``get_login_info``：既确认鉴权通过，也拿到机器人自己的账号号
   （用来过滤自己发的消息）。被拒绝时退避 60 秒再试，并向 daemon 送一条 error 事件，只送一次。
+- 只读接口 ``fetch_recent_group_history(group_id, count=12)`` 通过短连接调用
+  ``get_group_msg_history`` 拉取某群最近若干条消息，供 daemon 在首次收到群消息时懒加载为初始
+  上下文；服务端不支持、超时或任何报错都静默返回空列表，绝不阻塞启动或影响当前消息。
 """
 
 from __future__ import annotations
@@ -112,6 +115,13 @@ def owner_id() -> str:
 SEND_ECHO = "watcher-send"
 SEND_TIMEOUT_S = 15.0
 SEND_OPEN_TIMEOUT_S = 10.0
+
+# 群历史懒加载：只读调用 get_group_msg_history 的默认条数 / echo / 等应答超时（秒）。
+# 超时取得比发送短：历史只是初始上下文，服务端不支持或卡住时宁可静默放弃，也不能拖住当前消息。
+HISTORY_ACTION = "get_group_msg_history"
+HISTORY_ECHO = "watcher-history"
+HISTORY_COUNT = 12
+HISTORY_TIMEOUT_S = 5.0
 
 # 断线重连退避序列（秒）/ 鉴权被拒后的重试间隔 / 握手（get_login_info 应答）超时 / 事件文本上限。
 BACKOFF_S = (1, 2, 5, 10, 30)
@@ -292,6 +302,23 @@ def _self_peer_id(frame: dict[str, Any], bot_id: int) -> int:
     return 0
 
 
+def event_timestamp(frame: Any, now: float | None = None) -> float:
+    """The event's epoch timestamp: OneBot's ``time`` field when valid, else ``now`` / the wall clock.
+
+    中文：事件时间戳（epoch 秒）。OneBot 消息帧自带 ``time``（Unix 秒），优先用它，这样历史消息和
+    实时消息的 HH:MM 都以服务端记录的时间为准；字段缺失或非法时退回传入的 now 或当前时间。
+    """
+    fallback = time.time() if now is None else now
+    if isinstance(frame, dict):
+        try:
+            value = float(frame.get("time"))
+        except (TypeError, ValueError):
+            return fallback
+        if value > 0:
+            return value
+    return fallback
+
+
 def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: float | None = None) -> dict[str, Any] | None:
     """One OneBot frame as an event for the daemon, or None when the channel must stay silent about
     it: not a group or private message, a group outside the whitelist (``None`` allows every
@@ -323,6 +350,7 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
     bot_id = int(self_id or frame.get("self_id") or 0)
     if not bot_id:
         return None  # 拿不到机器人账号时不猜：既不知道谁是自己，也不知道 @ 的是谁
+    timestamp = event_timestamp(frame, now)
     text, mentions = simple_text(frame.get("message"), bot_id)
     if not text:
         return None
@@ -336,6 +364,7 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
                                 "sender_name": SELF_NAME, "message_id": frame.get("message_id")}
         if is_group:
             meta["group_id"] = group_id
+            meta["timestamp"] = timestamp  # 群历史 JSON 的 time 字段由它生成（固定 HH:MM）
         return {"source": SELF_SOURCE, "text": text, "priority": 0, "meta": meta}
     sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
     name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
@@ -346,10 +375,49 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
                 "meta": {"channel": PRIVATE_CHANNEL, "user_id": user_id, "sender_name": name[:64],
                          "message_id": frame.get("message_id"), "is_owner": is_owner}}
     meta = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
-            "message_id": frame.get("message_id"), "mentions_bot": mentions, "is_owner": is_owner}
+            "message_id": frame.get("message_id"), "mentions_bot": mentions, "is_owner": is_owner,
+            "timestamp": timestamp}
     recent_self = recent_self_message(group_id, now)
     if recent_self is not None:
         meta["recent_self_msg"] = recent_self
+    return {"source": "chat", "text": text, "priority": 100, "meta": meta}
+
+
+def history_event(frame: Any, group_id: Any, self_id: int = 0) -> dict[str, Any] | None:
+    """One ``get_group_msg_history`` message as the event shape ``normalize_event`` builds.
+
+    中文：把 get_group_msg_history 返回的一条原始 OneBot 消息转成与 normalize_event 相同结构的事件，
+    供 daemon 写入群会话的初始上下文。只处理群消息；不是字典或没有可读文本时返回 None。
+    - 时间戳取消息自带的 ``time``（缺失时用当前时间）放进 meta.timestamp，reflex 据此生成固定 HH:MM；
+    - user_id 等于机器人自己（或 post_type 为 message_sent）时视为十香的话，返回 source="self"；
+    - 其余消息带 is_owner / mentions_bot，字段与实时群消息保持一致。
+    """
+    if not isinstance(frame, dict):
+        return None
+    try:
+        group = int(frame.get("group_id") or group_id)
+        user_id = int(frame.get("user_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not group:
+        return None
+    raw_message = frame.get("message")
+    if raw_message is None:
+        raw_message = frame.get("raw_message")
+    text, mentions = simple_text(raw_message, self_id)
+    if not text:
+        return None
+    timestamp = event_timestamp(frame)
+    sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
+    name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
+    if frame.get("post_type") == "message_sent" or (self_id and user_id == self_id):
+        return {"source": SELF_SOURCE, "text": text, "priority": 0,
+                "meta": {"channel": CHANNEL, "group_id": group, "user_id": user_id,
+                         "sender_name": SELF_NAME, "message_id": frame.get("message_id"),
+                         "timestamp": timestamp}}
+    meta = {"channel": CHANNEL, "group_id": group, "user_id": user_id, "sender_name": name[:64],
+            "message_id": frame.get("message_id"), "mentions_bot": mentions,
+            "is_owner": str(user_id) == owner_id(), "timestamp": timestamp}
     return {"source": "chat", "text": text, "priority": 100, "meta": meta}
 
 
@@ -440,11 +508,13 @@ def run_blocking(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
-async def _send_frame(url: str, token: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
-    """One short-lived connection, one API call (``send_group_msg`` / ``send_private_msg``), then close.
+async def _send_frame(url: str, token: str, action: str, params: dict[str, Any], *,
+                      echo: str = SEND_ECHO, timeout: float = SEND_TIMEOUT_S) -> dict[str, Any]:
+    """One short-lived connection, one API call (``send_group_msg`` / ``send_private_msg`` /
+    ``get_group_msg_history``), then close.
 
     中文：一次连接只发一帧并等带同一个 echo 的应答。服务端在这条短连接上顺带推来的事件帧
-    直接跳过（daemon 的长连接同样会收到它们，不会漏）。不走代理，15 秒无应答算失败。
+    直接跳过（daemon 的长连接同样会收到它们，不会漏）。不走代理，``timeout`` 秒无应答算失败。
     任何异常都转成 SendError，只保留异常类型名——websockets 的异常文本里可能带着地址。
     关闭连接时的异常被吞掉，发送本身的失败原因不会被它盖住。
     """
@@ -452,7 +522,7 @@ async def _send_frame(url: str, token: str, action: str, params: dict[str, Any])
         import websockets  # 延迟导入：只有真正要连接时才需要
 
         ws = await websockets.connect(url, additional_headers={"Authorization": f"Bearer {token}"},
-                                      open_timeout=SEND_OPEN_TIMEOUT_S, close_timeout=3.0, proxy=None)
+                                      open_timeout=min(SEND_OPEN_TIMEOUT_S, timeout), close_timeout=3.0, proxy=None)
     except SendError:
         raise
     except ImportError:
@@ -460,14 +530,14 @@ async def _send_frame(url: str, token: str, action: str, params: dict[str, Any])
     except Exception as exc:
         raise SendError(f"{type(exc).__name__}: could not deliver the message") from None
     try:
-        await ws.send(json.dumps({"action": action, "params": params, "echo": SEND_ECHO}, ensure_ascii=False))
+        await ws.send(json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False))
         while True:
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=SEND_TIMEOUT_S)
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
             except asyncio.TimeoutError:
                 raise SendError(f"the OneBot server did not answer {action} in time") from None
             frame = _json_frame(raw)
-            if frame is not None and frame.get("echo") == SEND_ECHO:
+            if frame is not None and frame.get("echo") == echo:
                 return frame
     except (SendError, asyncio.CancelledError):
         raise
@@ -478,6 +548,45 @@ async def _send_frame(url: str, token: str, action: str, params: dict[str, Any])
             await ws.close()
         except Exception:
             pass
+
+
+def fetch_recent_group_history(group_id: Any, count: int = HISTORY_COUNT, *, url: str | None = None,
+                               token: str | None = None, timeout: float = HISTORY_TIMEOUT_S) -> list[dict[str, Any]]:
+    """Read-only: a group's recent messages from ``get_group_msg_history``; ``[]`` on any failure.
+
+    中文：只读拉取某个群最近 ``count`` 条消息（默认 12 条，落在 10–15 条区间）。走一条短连接调用
+    OneBot 11 的 ``get_group_msg_history``（参数 ``group_id``、``count``）；服务端不支持、超时、
+    鉴权失败、应答格式不对等任何异常都静默返回空列表——历史只是给群会话补初始上下文的附属品，
+    绝不阻塞启动，也不影响当前消息。返回原始 OneBot 消息字典列表（按时间从早到晚，最多 ``count`` 条）；
+    调用方用 ``history_event`` 转成事件。
+    """
+    url = (os.environ.get(URL_ENV, "") if url is None else url).strip()
+    token = (os.environ.get(TOKEN_ENV, "") if token is None else token).strip()
+    if not url or not token:
+        return []
+    try:
+        group = int(group_id)
+        limit = max(1, min(int(count), 50))
+    except (TypeError, ValueError):
+        return []
+    try:
+        frame = run_blocking(_send_frame(url, token, HISTORY_ACTION, {"group_id": group, "count": limit},
+                                         echo=HISTORY_ECHO, timeout=timeout))
+    except Exception:
+        return []
+    if not isinstance(frame, dict) or frame.get("status") != "ok":
+        return []
+    data = frame.get("data")
+    messages = data.get("messages") if isinstance(data, dict) else data
+    if not isinstance(messages, list):
+        return []
+    items = [item for item in messages if isinstance(item, dict)]
+    # 有些 OneBot 实现会忽略 count：按 time 升序排好（从早到晚），只留最近的 limit 条；时间缺失时保持原序。
+    try:
+        items.sort(key=lambda item: float(item.get("time")))
+    except (TypeError, ValueError):
+        pass
+    return items[-limit:]
 
 
 def send_message(target: Any, text: Any = None, *, segments: Any = None, path: Path | None = None) -> dict[str, Any]:
@@ -697,6 +806,10 @@ class QQAdapter:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+
+    def fetch_recent_group_history(self, group_id: Any, count: int = HISTORY_COUNT) -> list[dict[str, Any]]:
+        """只读拉取该群最近消息（用本适配器的 url / token）；任何失败静默返回空列表，绝不抛出。"""
+        return fetch_recent_group_history(group_id, count, url=self.url, token=self._token)
 
     # ── events ─────────────────────────────────────────────────────────────────
     async def next_event(self) -> dict[str, Any]:

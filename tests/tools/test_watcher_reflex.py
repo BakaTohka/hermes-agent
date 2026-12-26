@@ -197,7 +197,7 @@ def test_group_rules_also_report_topics_tohka_is_genuinely_interested_in():
 def _group_event(text: str = "有人打游戏吗", **meta: object) -> dict:
     return {"source": "chat", "text": text, "priority": 100,
             "meta": {"channel": "qq_group", "group_id": "20001", "user_id": 7, "sender_name": "小明",
-                     "message_id": 5007, "mentions_bot": False, **meta}}
+                     "message_id": 5007, "mentions_bot": False, "timestamp": 1_800_000_000, **meta}}
 
 
 def test_group_system_prompt_is_fixed_and_byte_stable_across_calls():
@@ -225,9 +225,22 @@ def test_group_turn_is_a_compact_structured_json_user_message():
     content = messages[-1]["content"]
     assert content == json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":")), "紧凑 JSON，无多余空格"
     payload = json.loads(content)
-    assert payload == {"type": "group_msg", "group_id": "20001", "user_id": "3296434703",
+    assert payload == {"type": "group_msg", "group_id": "20001", "time": "16:00", "user_id": "3296434703",
                        "sender": "Koishi(C1all0,3296434703)", "is_owner": True, "mentions_bot": True,
                        "text": "十香在吗"}
+
+
+def test_group_message_time_is_fixed_hhmm_in_shanghai():
+    """群消息 / self_sent 的 JSON 都带固定 time=HH:MM（Asia/Shanghai，由事件时间戳生成，不动态改写）。"""
+    event = _group_event("晚上好", timestamp=1_800_000_000)
+    payload = reflex.group_message_payload(event)
+    assert payload["time"] == "16:00"
+    assert reflex.group_message_json(event) == reflex.group_message_json(event), "同一事件重复生成字节一致"
+    # 2026-12-26 00:00 Asia/Shanghai（= 2025-12-25 16:00 UTC）→ 00:00，证明按 UTC+8 而不是 UTC 格式化。
+    assert reflex.message_time({"timestamp": 1_766_678_400}) == "00:00"
+    assert reflex.self_sent_payload("20001", "我刚来", timestamp=1_800_000_000)["time"] == "16:00"
+    assert reflex.self_sent_payload("20001", "x", timestamp="9:05")["time"] == "09:05"
+    assert reflex.group_message_payload(_group_event("x", timestamp="08:07"))["time"] == "08:07"
 
 
 def test_group_history_is_continued_as_user_assistant_messages():

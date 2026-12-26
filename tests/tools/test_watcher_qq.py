@@ -42,6 +42,8 @@ class FakeOneBot:
     def __init__(self, token: str = "") -> None:
         self.token = token
         self.send_status = "ok"
+        self.history: list[dict] = []
+        self.history_status = "ok"
         self.api: list[dict] = []
         self.clients: set = set()
         self.headers: list[str] = []
@@ -72,6 +74,12 @@ class FakeOneBot:
                     await websocket.send(json.dumps({"status": self.send_status, "retcode": 0 if ok else 1200,
                                                      "echo": frame.get("echo"), "wording": "dropped",
                                                      "data": {"message_id": 9001} if ok else None}))
+                elif frame.get("action") == "get_group_msg_history":
+                    ok = self.history_status == "ok"
+                    await websocket.send(json.dumps({
+                        "status": self.history_status, "retcode": 0 if ok else 1404, "echo": frame.get("echo"),
+                        "wording": "unsupported" if not ok else "",
+                        "data": {"messages": self.history} if ok else None}, ensure_ascii=False))
         except Exception:
             pass
         finally:
@@ -165,10 +173,11 @@ def test_the_text_comes_from_cq_codes_or_segments_and_a_mention_of_the_bot_is_ma
 
 def test_only_whitelisted_group_messages_from_other_people_become_events():
     allowed = {_GROUP}
-    event = qq.normalize_event(_group_frame("十香在吗", card="群名片"), _BOT, allowed)
+    event = qq.normalize_event(_group_frame("十香在吗", card="群名片", time=1_800_000_000), _BOT, allowed)
     assert event["source"] == "chat" and event["text"] == "十香在吗" and event["priority"] == 100
     assert event["meta"] == {"channel": "qq_group", "group_id": _GROUP, "user_id": 7, "sender_name": "群名片",
-                             "message_id": 5007, "mentions_bot": False, "is_owner": False}
+                             "message_id": 5007, "mentions_bot": False, "is_owner": False,
+                             "timestamp": 1_800_000_000.0}
     assert qq.normalize_event(_group_frame(nickname="昵称"), _BOT, allowed)["meta"]["sender_name"] == "昵称"
     assert qq.normalize_event(_group_frame(user=7, nickname="", card=""), _BOT, allowed)["meta"]["sender_name"] == "7"
     assert qq.normalize_event(_group_frame("x", group=_OTHER_GROUP), _BOT, allowed) is None, "another group"
@@ -196,10 +205,10 @@ def test_koishi_is_marked_as_the_owner_by_his_qq_number(monkeypatch):
 
 def test_tohkas_own_message_becomes_a_self_event_for_the_history_only():
     # 十香自己发的消息不再被丢掉：成为 source="self" 的事件，daemon 只记进历史，不交给小模型。
-    own = qq.normalize_event(_group_frame("我刚来", user=_BOT, nickname="TohkaBot"), _BOT, {_GROUP})
+    own = qq.normalize_event(_group_frame("我刚来", user=_BOT, nickname="TohkaBot", time=1_800_000_000), _BOT, {_GROUP})
     assert own == {"source": "self", "text": "我刚来", "priority": 0,
                    "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": _BOT, "sender_name": "十香",
-                            "message_id": 5000 + _BOT}}
+                            "message_id": 5000 + _BOT, "timestamp": 1_800_000_000.0}}
     # post_type="message_sent" 的回显同样算十香自己的消息；群不在白名单时照样丢弃。
     echoed = qq.normalize_event({"post_type": "message_sent", "message_type": "group", "group_id": _GROUP,
                                  "self_id": _BOT, "user_id": _BOT, "message_id": 1,
@@ -211,6 +220,22 @@ def test_tohkas_own_message_becomes_a_self_event_for_the_history_only():
     assert private == {"source": "self", "text": "在吗", "priority": 0,
                        "meta": {"channel": "qq_private", "user_id": 778899, "sender_name": "十香", "message_id": 6000 + _BOT}}
     assert qq.normalize_event(_private_frame("在吗", user=_BOT), _BOT, {_GROUP}) is None
+
+
+def test_history_event_converts_a_history_message_and_keeps_its_timestamp():
+    """get_group_msg_history 的原始消息转成事件：字段与实时群消息一致，time 保留服务端时间戳。"""
+    frame = {"message_id": 11, "time": 1_800_000_000, "group_id": _GROUP, "user_id": 8,
+             "sender": {"card": "小红"}, "message": [{"type": "text", "data": {"text": "晚上好"}}]}
+    event = qq.history_event(frame, _GROUP, _BOT)
+    assert event is not None
+    assert event == {"source": "chat", "text": "晚上好", "priority": 100,
+                     "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": 8, "sender_name": "小红",
+                              "message_id": 11, "mentions_bot": False, "is_owner": False,
+                              "timestamp": 1_800_000_000.0}}
+    own = qq.history_event({**frame, "user_id": _BOT, "message_id": 12}, _GROUP, _BOT)
+    assert own is not None and own["source"] == "self" and own["meta"]["sender_name"] == "十香"
+    assert qq.history_event({"message": []}, _GROUP, _BOT) is None
+    assert qq.history_event("not a message", _GROUP, _BOT) is None
 
 
 def test_the_adapter_needs_its_own_url_token_and_whitelist(monkeypatch):
@@ -455,11 +480,41 @@ async def test_send_also_works_when_called_on_a_running_event_loop(tmp_path, mon
         assert result["ok"] is True and bot.sent[0][1]["message"] == "在循环里发"
 
 
+def test_fetch_recent_group_history_reads_messages_and_swallows_failures(tmp_path, monkeypatch):
+    """只读拉取群历史：调用 get_group_msg_history（group_id、count），按时间从早到晚返回；失败静默空列表。"""
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        _send_env(monkeypatch, bot, tmp_path)
+        bot.history = [
+            {"message_id": 2, "time": 1_800_000_060, "user_id": 8, "sender": {"nickname": "小红"},
+             "message": [{"type": "text", "data": {"text": "第二句"}}]},
+            {"message_id": 1, "time": 1_800_000_000, "user_id": 7, "sender": {"nickname": "小明"},
+             "message": [{"type": "text", "data": {"text": "第一句"}}]},
+        ]
+        messages = qq.fetch_recent_group_history(_GROUP, 12)
+        assert [m["message_id"] for m in messages] == [1, 2], "按时间从早到晚排好"
+        calls = [(frame["action"], frame["params"]) for frame in bot.api]
+        assert ("get_group_msg_history", {"group_id": _GROUP, "count": 12}) in calls
+        assert bot.sent == [], "只读接口不发送任何消息"
+        # 适配器方法用自己的 url/token，不依赖环境变量。
+        monkeypatch.delenv("QQ_ONEBOT_URL")
+        adapter = qq.QQAdapter(url=bot.url, access_token=_TOKEN, allowed_groups={_GROUP})
+        assert [m["message_id"] for m in adapter.fetch_recent_group_history(_GROUP, 12)] == [1, 2]
+        # 服务端不支持 / 报错：静默返回空列表，绝不抛异常（环境变量仍在，确实打到了服务端）。
+        monkeypatch.setenv("QQ_ONEBOT_URL", bot.url)
+        bot.history_status = "failed"
+        assert qq.fetch_recent_group_history(_GROUP, 12) == []
+        # 缺配置也静默返回空列表。
+        monkeypatch.delenv("QQ_ONEBOT_URL")
+        monkeypatch.delenv("QQ_ONEBOT_TOKEN", raising=False)
+        assert qq.fetch_recent_group_history(_GROUP, 12) == []
+
+
 # ── the reflex layer: a group message is ignored or escalated, never answered ───
 def _group_event(text="有人打游戏吗", **meta):
     return {"source": "chat", "text": text, "priority": 100,
             "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": 7, "sender_name": "小明",
-                     "message_id": 5007, "mentions_bot": False, **meta}}
+                     "message_id": 5007, "mentions_bot": False, "timestamp": 1_800_000_000, **meta}}
 
 
 class _Calls:
@@ -491,8 +546,8 @@ def test_group_chatter_between_other_members_is_ignored():
     assert "特别注意" not in system, "十香没有刚发言时，不提“她发起了对话”的规则"
     assert "C1all0" in system and "Koishi" in system, "群友在找 Koishi 或跟他说话时也要上报，好让十香搭话"
     payload = json.loads(messages[-1]["content"])
-    assert payload == {"type": "group_msg", "group_id": str(_GROUP), "user_id": "7", "sender": "小明(7)",
-                       "is_owner": False, "mentions_bot": False, "text": "哈哈哈哈"}
+    assert payload == {"type": "group_msg", "group_id": str(_GROUP), "time": "16:00", "user_id": "7",
+                       "sender": "小明(7)", "is_owner": False, "mentions_bot": False, "text": "哈哈哈哈"}
     assert "哈哈哈哈" not in system, "动态消息只在 user JSON 里，不进固定 system prompt"
 
 
@@ -704,7 +759,7 @@ async def test_the_daemon_keeps_recent_history_per_conversation_with_sender_name
     history = seen[-1][1]
     assert [m["role"] for m in history] == ["user", "assistant"]
     assert json.loads(history[0]["content"]) == {
-        "type": "group_msg", "group_id": str(_GROUP), "user_id": "7", "sender": "小明(7)",
+        "type": "group_msg", "group_id": str(_GROUP), "time": "16:00", "user_id": "7", "sender": "小明(7)",
         "is_owner": False, "mentions_bot": False, "text": "十香在吗"}
     assert history[1]["content"] == '{"act":"ignore"}'
     assert set(daemon._messages) == {f"qq_group:{_GROUP}", f"qq_group:{_OTHER_GROUP}"}
@@ -751,12 +806,13 @@ async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(
     monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
     daemon = WatcherDaemon(kind="qq", directory=tmp_path, adapter=Adapter(), decide=decide)
     echo = {"source": "self", "text": "我刚来", "priority": 0,
-            "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": _BOT, "sender_name": "十香"}}
+            "meta": {"channel": "qq_group", "group_id": _GROUP, "user_id": _BOT, "sender_name": "十香",
+                     "timestamp": 1_800_000_000}}
     assert await daemon.handle(echo) == "self"
     assert calls == [] and daemon.counters == {"reflex": 0, "escalate": 0, "failed": 0, "ignored": 0}
     assert not (tmp_path / "events.jsonl").exists(), "her own line wakes nobody"
     assert daemon._messages[f"qq_group:{_GROUP}"] == [
-        {"role": "user", "content": reflex.self_sent_json(_GROUP, "我刚来")}]
+        {"role": "user", "content": reflex.self_sent_json(_GROUP, "我刚来", timestamp=1_800_000_000)}]
     assert f"qq_group:{_GROUP}" not in daemon._history, "群会话只写 messages，不再写旧的 _history"
     # 同一句话再回显一次（或由 last_sent 同步补上）不重复记。
     assert await daemon.handle(dict(echo)) == "self"
@@ -792,6 +848,62 @@ async def test_what_tohka_herself_says_only_enters_the_history_never_a_decision(
     daemon._sync_self_messages(now)
     path.unlink()
     daemon._sync_self_messages(now)
+
+
+@pytest.mark.asyncio
+async def test_first_group_message_lazily_loads_recent_history_once(tmp_path, monkeypatch):
+    """某个 qq_group 首次收到群消息且 messages 为空时，懒加载一次最近群历史作为初始上下文（带固定 HH:MM）。"""
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
+    fetched: list[tuple[int, int]] = []
+    calls: list[dict] = []
+    frames = [
+        {"message_id": 7001, "time": 1_800_000_000, "group_id": _GROUP, "user_id": 7,
+         "sender": {"card": "小明"}, "message": [{"type": "text", "data": {"text": "历史第一句"}}]},
+        {"message_id": 7002, "time": 1_800_000_060, "group_id": _GROUP, "user_id": _BOT,
+         "sender": {"nickname": "TohkaBot"}, "message": [{"type": "text", "data": {"text": "十香历史发言"}}]},
+        {"message_id": 7003, "time": 1_800_000_120, "group_id": _GROUP, "user_id": 8,
+         "sender": {"card": "小红"}, "message": [{"type": "text", "data": {"text": "当前这条"}}]},
+    ]
+
+    def fake_fetch(group_id, count=12):
+        fetched.append((group_id, count))
+        return frames
+
+    monkeypatch.setattr(qq, "fetch_recent_group_history", fake_fetch)
+    daemon = _recording_daemon(tmp_path, lambda event, recent: calls.append(event) or {"route": "ignore"})
+    daemon.adapter._self_id = _BOT
+    current = _group_event("当前这条", user_id=8, sender_name="小红", message_id=7003, timestamp=1_800_000_120)
+    assert await daemon.handle(current) == "ignored"
+    key = f"qq_group:{_GROUP}"
+    assert fetched == [(_GROUP, 12)], "首次群消息懒加载一次最近历史（默认 12 条）"
+    assert len(calls) == 1 and calls[0]["text"] == "当前这条", "当前消息照常判定"
+    contents = [json.loads(m["content"]) for m in daemon._messages[key] if m["role"] == "user"]
+    assert [c["text"] for c in contents] == ["历史第一句", "十香历史发言", "当前这条"], "历史在前、当前消息在后且不重复"
+    assert [c["type"] for c in contents] == ["group_msg", "self_sent", "group_msg"]
+    assert [c["time"] for c in contents] == ["16:00", "16:01", "16:02"], "每条消息带固定的 Asia/Shanghai HH:MM"
+    assert contents[0]["sender"] == "小明(7)" and contents[1]["sender"] == "十香"
+    # 同一群第二条消息不再拉历史。
+    assert await daemon.handle(_group_event("再来一句", sender_name="小刚", user_id=9)) == "ignored"
+    assert len(fetched) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_history_failure_never_blocks_the_current_message(tmp_path, monkeypatch):
+    """历史接口报错或服务端不支持：静默跳过，当前群消息照常进入判定与 messages。"""
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
+    calls: list[dict] = []
+
+    def broken(group_id, count=12):
+        raise RuntimeError("unsupported")
+
+    monkeypatch.setattr(qq, "fetch_recent_group_history", broken)
+    daemon = _recording_daemon(tmp_path, lambda event, recent: calls.append(event) or {"route": "ignore"})
+    assert await daemon.handle(_group_event("十香在吗")) == "ignored"
+    assert len(calls) == 1 and calls[0]["text"] == "十香在吗"
+    messages = daemon._messages[f"qq_group:{_GROUP}"]
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert json.loads(messages[0]["content"])["text"] == "十香在吗"
+    assert daemon._group_history_loaded == {f"qq_group:{_GROUP}"}, "失败也标记已尝试，不反复重试"
 
 
 # ── the daemon ─────────────────────────────────────────────────────────────────
