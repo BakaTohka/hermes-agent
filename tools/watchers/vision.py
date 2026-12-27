@@ -14,6 +14,7 @@
   HERMES_HOME 时仅内存；启动加载、原子写入、读写异常静默降级）；单条消息最多解析前
   ``MAX_IMAGES`` 张图，防止刷图轰炸。
 - 降级：单次请求超时 8 秒、HTTP 错误、应答为空或读不懂一律返回 None，调用方保留 ``[图片]``；
+  失败时只记一行脱敏 WARNING（finish_reason / 异常类型 / 缓存 key，不含 URL 或 token），
   任何异常都不会抛到消息主流程。
 - 边界：本模块只负责「调接口 + 解析 + 替换文本」；图片 URL 提取在 ``qq.image_urls``，什么时候
   调用（在事件进入历史 / 防抖 / 反射层之前、工作线程里并限制总时长）由 ``qq.QQAdapter`` 决定。
@@ -21,8 +22,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import threading
@@ -35,7 +38,9 @@ import httpx
 
 # 视觉请求参数：提示词要求极简中文一句话；超时短，避免拖住消息主流程。
 VISION_TIMEOUT_S = 8.0
-MAX_TOKENS = 80
+# 推理模型会先把 max_tokens 花在 reasoning_content 上（80 曾导致正文为 null、finish_reason=length），
+# 这里留足思考 + 一句话正文的空间。
+MAX_TOKENS = 512
 TEMPERATURE = 0.2
 DESCRIPTION_LIMIT = 40
 # 单条消息最多解析前几张图；单条消息看图总预算（秒），超时则未完成的部分回退 [图片]。
@@ -47,6 +52,8 @@ CACHE_SIZE = 500
 CACHE_FILENAME = "vision_cache.json"
 # 32 位十六进制 MD5（OneBot 图片 file 去掉扩展名后的常见形式）。
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+log = logging.getLogger(__name__)
 
 # 环境变量名：开关默认开启；模型 / 端点 / key 默认复用反射层，可用 QQ_VISION_* 单独覆盖。
 VISION_ENABLED_ENV = "QQ_VISION_ENABLED"
@@ -65,6 +72,22 @@ USER_PROMPT = "描述这张图片（不超过 40 字）。"
 
 class VisionError(Exception):
     """视觉请求未能发出，或返回内容无法解析。文本只含状态码 / 异常类型名，不含凭据与图片地址。"""
+
+    def __init__(self, detail: str, *, finish_reason: str = "") -> None:
+        super().__init__(detail)
+        # 上游 finish_reason（如 length）只用于失败告警，空串表示未拿到。
+        self.finish_reason = finish_reason
+
+
+def _safe_cache_key(cache_key: Any) -> str:
+    """日志用缓存 key：fu:/md5: 原样保留；URL 或其它形式只记不可逆短哈希，避免泄露地址。"""
+    key = str(cache_key or "").strip()
+    if not key:
+        return "-"
+    if key.startswith(("fu:", "md5:")):
+        return key[:80]
+    prefix = "url#" if "://" in key else "key#"
+    return prefix + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
 def clean_description(text: Any, limit: int = DESCRIPTION_LIMIT) -> str:
@@ -255,11 +278,19 @@ class VisionClient:
         if response.status_code != 200:
             raise VisionError(f"HTTP {response.status_code}")
         try:
-            content = response.json()["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            payload = response.json()
+            choice = payload["choices"][0]
+            message = choice["message"]
+            content = message.get("content")
+            raw_finish = choice.get("finish_reason")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise VisionError("unreadable completion") from None
+        # finish_reason 来自上游，压成单行短串，只用于失败告警。
+        finish_reason = re.sub(r"\s+", "_", str(raw_finish or "")).strip("_")[:32]
         if not isinstance(content, str):
-            raise VisionError("unreadable completion")
+            raise VisionError("unreadable completion", finish_reason=finish_reason)
+        if not content.strip():
+            raise VisionError("empty content", finish_reason=finish_reason)
         return content
 
     def describe(self, image_url: str, cache_key: str | None = None) -> str | None:
@@ -278,15 +309,33 @@ class VisionClient:
             return cached
         try:
             content = self._request(url)
-        except VisionError:
+        except VisionError as exc:
+            self._warn_failure(key, exc)
             return None
-        except Exception:  # noqa: BLE001 —— 任何意外都不允许影响消息主流程
+        except Exception as exc:  # noqa: BLE001 —— 任何意外都不允许影响消息主流程
+            self._warn_failure(key, exc)
             return None
         description = clean_description(content)
         if not description:
+            self._warn_failure(key, VisionError("empty description"))
             return None
         self._cache_put(key, description)
         return description
+
+    @staticmethod
+    def _warn_failure(cache_key: str, exc: BaseException) -> None:
+        """失败时记一行脱敏 WARNING：仅含 finish_reason / 异常类型 / 缓存 key，不含 URL 或 token。
+
+        中文：VisionError 的文本由本模块构造（状态码 / 异常类型名），可安全输出；其它异常只写
+        类型名，绝不拼接异常消息，避免上游错误文本夹带 URL 或凭据。
+        """
+        finish_reason = str(getattr(exc, "finish_reason", "") or "-") or "-"
+        if isinstance(exc, VisionError) and str(exc).strip():
+            error = f"VisionError({str(exc).strip()})"
+        else:
+            error = type(exc).__name__
+        log.warning("vision failed: finish_reason=%s error=%s cache_key=%s",
+                    finish_reason, error, _safe_cache_key(cache_key))
 
     @classmethod
     def from_config(cls, config: Mapping[str, str], *, cache_path: Path | str | None = None) -> "VisionClient":

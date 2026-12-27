@@ -1248,6 +1248,24 @@ def test_vision_failures_fall_back_to_placeholder():
     assert vision.enrich_text("图[图片]", [_IMG1], lambda url: (_ for _ in ()).throw(RuntimeError("boom"))) == "图[图片]"
 
 
+def test_vision_length_exhausted_logs_sanitized_warning(caplog):
+    """正文被推理耗尽（content=null, finish_reason=length）时返回 None，只记脱敏 WARNING，并留足 max_tokens。"""
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{
+            "message": {"content": None, "reasoning_content": "想了很多"}, "finish_reason": "length"}]})
+
+    client = _vision_client(handler)
+    with caplog.at_level("WARNING", logger=vision.log.name):
+        assert client.describe(_IMG1) is None
+    assert calls and calls[0]["max_tokens"] == 512
+    logged = "\n".join(r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert "finish_reason=length" in logged and "VisionError(" in logged and "cache_key=url#" in logged
+    assert _IMG1 not in logged and "test-key" not in logged, "日志不得含图片 URL 或凭据"
+
+
 def test_vision_cache_dedups_same_url_and_evicts_lru():
     """同一 URL 的成功描述命中缓存不再请求；小容量缓存按最久未用淘汰。"""
     calls: list[dict] = []
