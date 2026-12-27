@@ -1159,10 +1159,12 @@ _IMG2 = "https://img.example.test/b.jpg"
 _IMG3 = "https://img.example.test/c.jpg"
 
 
-def _vision_client(handler, *, cache_size: int = vision.CACHE_SIZE) -> vision.VisionClient:
+def _vision_client(handler, *, cache_size: int = vision.CACHE_SIZE,
+                   cache_path: Path | None = None) -> vision.VisionClient:
     """用 httpx.MockTransport 构造视觉客户端（不发真实网络请求）。"""
     return vision.VisionClient("https://api.example.test/v1/", "test-key", "vision-model",
-                               transport=httpx.MockTransport(handler), cache_size=cache_size)
+                               transport=httpx.MockTransport(handler), cache_size=cache_size,
+                               cache_path=cache_path)
 
 
 def _ok_vision_handler(content: str, calls: list[dict] | None = None):
@@ -1357,3 +1359,129 @@ async def test_adapter_enriches_image_event_to_plain_text_and_times_out_safely(m
     off_adapter._self_id = _BOT
     off_adapter._queue.put_nowait(frame)
     assert (await asyncio.wait_for(off_adapter.next_event(), 5))["text"] == "看[图片]"
+
+
+# ── 分级缓存 key 与落盘持久化 ────────────────────────────────────────────────
+_MD5_A = "0123456789abcdef0123456789abcdef"
+_MD5_B = "FEDCBA9876543210FEDCBA9876543210"
+
+
+def test_image_cache_key_prefers_file_unique_then_md5_then_url_without_query():
+    """缓存 key 优先级：非空 file_unique -> file 去扩展名的 32 位 MD5 -> 去 query 的 URL。"""
+    url = "https://img.example.test/a.jpg?sign=old&x=1"
+    assert vision.image_cache_key(url, f"{_MD5_A}.jpg", "uniq-1") == "fu:uniq-1"
+    assert qq.image_cache_key(url, f"{_MD5_A}.jpg", "  uniq-1  ") == "fu:uniq-1", "file_unique 最高优先"
+    assert vision.image_cache_key(url, f"{_MD5_B}.png", "   ") == f"md5:{_MD5_B.lower()}", "MD5 统一小写"
+    assert vision.image_cache_key(url, f"dir/{_MD5_A}.jpg", "") == f"md5:{_MD5_A}"
+    assert vision.image_cache_key(url, "not-md5.jpg", "") == "https://img.example.test/a.jpg", "兜底去掉 query"
+    assert vision.image_cache_key("https://img.example.test/a.jpg?sign=1#frag") == "https://img.example.test/a.jpg"
+    assert vision.image_cache_key("", "", "") == ""
+
+
+def test_image_segments_extract_all_fields_from_cq_codes_and_arrays_and_fill_meta_keys():
+    """CQ 码与数组段都提取 url / file / file_unique；normalize_event 写入等长 image_keys。"""
+    cq = f"[CQ:image,file={_MD5_A}.jpg,file_unique=u1,url=https://img.example.test/a.jpg?sign=1]"
+    assert qq.image_segments(cq) == [{"url": "https://img.example.test/a.jpg?sign=1",
+                                     "file": f"{_MD5_A}.jpg", "file_unique": "u1"}]
+    segments = [
+        {"type": "text", "data": {"text": "看"}},
+        {"type": "image", "data": {"url": "https://img.example.test/b.jpg?sign=2",
+                                   "file": f"{_MD5_B}.png", "file_unique": ""}},
+        {"type": "image", "data": {}},
+    ]
+    assert qq.image_segments(segments) == [
+        {"url": "https://img.example.test/b.jpg?sign=2", "file": f"{_MD5_B}.png", "file_unique": ""},
+        {"url": "", "file": "", "file_unique": ""},
+    ]
+    meta = qq.normalize_event(_group_frame("看", message=segments), _BOT, {_GROUP})["meta"]
+    assert meta["images"] == ["https://img.example.test/b.jpg?sign=2", None]
+    assert meta["image_keys"] == [f"md5:{_MD5_B.lower()}", None]
+
+
+def test_same_md5_with_different_signed_urls_hits_vision_cache():
+    """同一张表情包换不同签名 URL（file 同 MD5）只发一次视觉请求。"""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body["messages"][1]["content"][1]["image_url"]["url"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "一只橘猫"}}]})
+
+    client = _vision_client(handler)
+    first = qq.normalize_event(_group_frame("看", message=[
+        {"type": "text", "data": {"text": "看"}},
+        {"type": "image", "data": {"url": "https://img.example.test/a.jpg?sign=first", "file": f"{_MD5_A}.jpg"}}]),
+        _BOT, {_GROUP})
+    second = qq.normalize_event(_group_frame("再看", message=[
+        {"type": "text", "data": {"text": "再看"}},
+        {"type": "image", "data": {"url": "https://img.example.test/a.jpg?sign=second", "file": f"{_MD5_A}.png"}}]),
+        _BOT, {_GROUP})
+    assert first is not None and second is not None
+    assert vision.enrich_event(first, client.describe)["text"] == "看[图片: 一只橘猫]"
+    assert vision.enrich_event(second, client.describe)["text"] == "再看[图片: 一只橘猫]"
+    assert calls == ["https://img.example.test/a.jpg?sign=first"], "第二次命中 md5 key 缓存"
+
+
+def test_vision_cache_persists_to_json_and_reloads_after_restart(tmp_path):
+    """成功描述原子写入 JSON；新客户端（模拟重启）加载后同 key 直接命中、不再请求。"""
+    cache_path = tmp_path / "watchers" / "qq" / "vision_cache.json"
+    calls: list[dict] = []
+    first = _vision_client(_ok_vision_handler("缓存里的猫", calls), cache_path=cache_path)
+    key = vision.image_cache_key(file=f"{_MD5_A}.jpg")
+    assert key == f"md5:{_MD5_A}"
+    assert first.describe("https://img.example.test/a.jpg?sign=1", cache_key=key) == "缓存里的猫"
+    assert len(calls) == 1 and cache_path.exists()
+    assert json.loads(cache_path.read_text(encoding="utf-8")) == {key: "缓存里的猫"}
+    assert not list(cache_path.parent.glob("*.tmp")), "原子替换后不留下临时文件"
+
+    restarted_calls: list[dict] = []
+    restarted = _vision_client(_ok_vision_handler("不该再请求", restarted_calls), cache_path=cache_path)
+    assert restarted.describe("https://img.example.test/a.jpg?sign=2", cache_key=key) == "缓存里的猫"
+    assert restarted_calls == []
+    # 走 QQ 事件链路：重启后的客户端凭 meta.image_keys 命中同一张表情包。
+    event = qq.normalize_event(_group_frame("看", message=[
+        {"type": "text", "data": {"text": "看"}},
+        {"type": "image", "data": {"url": "https://img.example.test/a.jpg?sign=3", "file": f"{_MD5_A}.jpg"}}]),
+        _BOT, {_GROUP})
+    assert event is not None
+    assert vision.enrich_event(event, restarted.describe)["text"] == "看[图片: 缓存里的猫]"
+    assert restarted_calls == []
+
+
+def test_vision_cache_json_enforces_limit_and_degrades_silently_on_bad_files(tmp_path):
+    """持久化保留上限（LRU 淘汰）；损坏 JSON 与写入失败静默降级，不影响看图主流程。"""
+    cache_path = tmp_path / "vision_cache.json"
+    calls: list[dict] = []
+    tiny = _vision_client(_ok_vision_handler("猫", calls), cache_size=2, cache_path=cache_path)
+    for index in (1, 2, 3):
+        assert tiny.describe(f"https://img.example.test/{index}.jpg") == "猫"
+    assert list(json.loads(cache_path.read_text(encoding="utf-8"))) == [
+        "https://img.example.test/2.jpg", "https://img.example.test/3.jpg"], "容量 2：最久未用的被淘汰"
+    for broken in ("{not json", "[]", '{"k": 1}'):
+        cache_path.write_text(broken, encoding="utf-8")
+        assert _vision_client(_ok_vision_handler("x"), cache_path=cache_path)._cache == {}
+    # 父路径被普通文件占用，落盘失败也只静默降级，内存缓存照常工作。
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a dir", encoding="utf-8")
+    memory_only = _vision_client(_ok_vision_handler("猫", calls), cache_path=blocked / "vision_cache.json")
+    assert memory_only.describe("https://img.example.test/4.jpg") == "猫"
+    assert memory_only.describe("https://img.example.test/4.jpg") == "猫"
+
+
+def test_client_from_env_persists_under_hermes_home_and_uses_memory_without_it(tmp_path, monkeypatch):
+    """默认缓存路径在 <HERMES_HOME>/watchers/qq/vision_cache.json；无 HERMES_HOME 时仅内存。"""
+    for name in (vision.VISION_ENABLED_ENV, vision.VISION_MODEL_ENV,
+                 vision.VISION_BASE_URL_ENV, vision.VISION_API_KEY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(vision.VISION_BASE_URL_ENV, "https://api.example.test/v1")
+    monkeypatch.setenv(vision.VISION_API_KEY_ENV, "k")
+    monkeypatch.setenv(vision.VISION_MODEL_ENV, "m")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert vision.default_cache_path() is None
+    client = vision.client_from_env()
+    assert client is not None and client._cache_path is None
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    expected = tmp_path / "watchers" / "qq" / "vision_cache.json"
+    assert vision.default_cache_path() == expected
+    client = vision.client_from_env()
+    assert client is not None and client._cache_path == expected
