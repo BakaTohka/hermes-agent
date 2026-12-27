@@ -310,3 +310,121 @@ def test_the_tool_is_registered_and_reachable_through_the_delegation_toolset():
     assert entry is not None and entry.toolset == "delegation"
     assert registry.get_schema("watcher")["parameters"]["required"] == ["action", "kind"]
     assert "watcher" in resolve_toolset("delegation", include_registry=False)
+
+
+# ── desired state + restore after a gateway restart ────────────────────────────
+
+def _desired(tmp_path, kind="tohka"):
+    return spool.read_desired(_state_dir(tmp_path, kind))
+
+
+def test_start_records_the_watcher_as_wanted_running_and_stop_as_stopped(armed):
+    """start 把期望状态记为 running（已在运行时再次 start 也一样），stop 记为 stopped。"""
+    _call("start")
+    assert _desired(armed[0]) == "running"
+    assert _call("start")["already_running"] is True
+    assert _desired(armed[0]) == "running"
+    _call("stop")
+    assert _desired(armed[0]) == "stopped"
+    # daemon 不在时 stop 也会把期望状态写成 stopped。
+    spool.write_desired(_state_dir(armed[0]), "running", "tohka")
+    assert _call("stop")["was_running"] is False
+    assert _desired(armed[0]) == "stopped"
+
+
+def test_restore_bring_back_a_watcher_the_restart_killed_on_its_saved_route(armed):
+    """期望 running、进程已不在：按 route.json 的原路由重新拉起，路由不被改写。"""
+    tmp_path, spawned = armed
+    _call("start")
+    route = spool.read_route(_state_dir(tmp_path))
+    spawned[0].kill()  # what the unit's cgroup cleanup does to every daemon on restart
+    spawned[0].wait(timeout=10)
+    assert _call("status")["state"] == "stopped"
+
+    results = watcher_tool.restore_watchers(tmp_path, config={})
+
+    assert [(r["kind"], r["outcome"]) for r in results] == [("tohka", "restored")]
+    assert len(spawned) == 2 and results[0]["pid"] == spawned[1].pid
+    assert _call("status")["state"] == "running"
+    assert spool.read_route(_state_dir(tmp_path)) == route, "the route stays the one the user started it with"
+    assert _desired(tmp_path) == "running"
+
+
+def test_restore_never_starts_a_second_daemon_and_leaves_a_stopped_watcher_alone(armed):
+    """进程还活着就跳过（不重复拉起）；用户 stop 过的（期望 stopped）不再拉起。"""
+    home, spawned = armed
+    assert watcher_tool.restore_watchers(home, config={}) == [], "nothing was ever started here"
+    (home / "watchers" / "not_a_kind!").mkdir(parents=True)  # a directory that is not a kind's: ignored
+    assert watcher_tool.restore_watchers(home, config={}) == []
+    assert not spawned, "a daemon nobody asked for is not started"
+    _call("start")  # desired=running and alive
+    results = watcher_tool.restore_watchers(home, config={})
+    assert [(r["kind"], r["outcome"]) for r in results] == [("tohka", "running")]
+    assert len(spawned) == 1, "one daemon per kind"
+    _call("stop")
+    assert watcher_tool.restore_watchers(home, config={})[0]["outcome"] == "skipped"
+    assert len(spawned) == 1
+
+
+def test_restore_adopts_a_daemon_started_before_the_desired_file_existed(tmp_path, monkeypatch):
+    """本功能上线前启动的 watcher（没有 desired.json）还活着：补记为 running，下次重启才会被恢复。"""
+    stub_gateway_intent_probe(monkeypatch)
+    alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        directory = _state_dir(tmp_path)
+        spool.write_status(directory, kind="tohka", pid=alive.pid, pid_start=spool.process_start(alive.pid),
+                           state="running", heartbeat_at=time.time(), started_at=time.time())
+        results = watcher_tool.restore_watchers(tmp_path, config={})
+        assert [(r["kind"], r["outcome"]) for r in results] == [("tohka", "adopted")]
+        assert _desired(tmp_path) == "running"
+    finally:
+        alive.kill()
+        alive.wait(timeout=10)
+
+
+def test_one_watcher_that_cannot_start_does_not_stop_the_others(armed, monkeypatch):
+    """单个 kind 恢复失败只记在自己的结果里，其余 kind 照常恢复，restore_watchers 本身不抛异常。"""
+    tmp_path, spawned = armed
+    spool.write_desired(_state_dir(tmp_path, "nope"), "running", "nope")  # no adapter for this kind
+    spool.write_desired(_state_dir(tmp_path), "running", "tohka")
+
+    results = watcher_tool.restore_watchers(tmp_path, config={})
+
+    assert [(r["kind"], r["outcome"]) for r in results] == [("nope", "failed"), ("tohka", "restored")]
+    assert "Unknown watcher kind" in results[0]["error"] and "pid" not in results[0]
+    assert len(spawned) == 1, "the failing kind never stopped the next one"
+
+
+def test_an_error_inside_one_kinds_restore_is_reported_not_raised(armed, monkeypatch):
+    """某个 kind 的恢复过程中抛出异常：只变成它的 failed 结果（异常类型名），其余 kind 继续，函数不抛出。"""
+    tmp_path, spawned = armed
+    spool.write_desired(_state_dir(tmp_path, "nope"), "running", "nope")
+    spool.write_desired(_state_dir(tmp_path), "running", "tohka")
+    calls = []
+
+    def failing_liveness(directory):
+        calls.append(directory.name)
+        raise OSError("state directory vanished")
+
+    monkeypatch.setattr(watcher_tool, "_liveness", failing_liveness)
+    results = watcher_tool.restore_watchers(tmp_path, config={})
+    assert results == [{"kind": "nope", "outcome": "failed", "error": "OSError"},
+                       {"kind": "tohka", "outcome": "failed", "error": "OSError"}]
+    assert calls == ["nope", "tohka"], "the first failure does not stop the pass"
+    assert not spawned
+
+
+def test_a_restored_daemon_needs_no_session_context(armed, monkeypatch):
+    """恢复由 gateway 自己发起：没有会话上下文、不做“能否接收上报”检查，也不会把路由写成空。"""
+    tmp_path, spawned = armed
+    _call("start")
+    route = spool.read_route(_state_dir(tmp_path))
+    _call("stop")
+    for name in ("HERMES_SESSION_KEY", "HERMES_SESSION_ID", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID",
+                 "HERMES_SESSION_CHAT_TYPE", "HERMES_SESSION_USER_ID", "HERMES_SESSION_USER_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(watcher_tool, "_delivery_refusal", lambda: "no idle loop here")
+    spool.write_desired(_state_dir(tmp_path), "running", "tohka")
+
+    assert watcher_tool.restore_watchers(tmp_path, config={})[0]["outcome"] == "restored"
+    assert spool.read_route(_state_dir(tmp_path)) == route

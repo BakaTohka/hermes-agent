@@ -293,20 +293,27 @@ def _summary(kind: str, live: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
-    """启动 watcher，返回一个 JSON 结果。
+def _start(kind: str, config: dict[str, Any], route: dict[str, Any] | None = None, **_: Any) -> str:
+    """Start the watcher: whether ``start`` succeeded as a compact JSON object.
 
     步骤：当前会话能否接收上报 -> 该 kind 是否有适配器 -> 已在运行则直接返回现状 ->
     取 token 并拉起 daemon -> 最多等 START_WAIT_S，直到状态为 running 且 pid 与新进程一致，
-    然后写入本次会话的路由。启动失败时在结果里带上退出码和日志尾部。
+    然后写入路由与“用户要求运行”的期望状态。启动失败时在结果里带上退出码和日志尾部。
+
+    中文：``route`` 为空表示模型在本会话里调用（路由取自当前会话，先检查能否接收上报）；
+    gateway 启动时恢复已有 watcher 则传入 ``route``（route.json 里保存的原路由），
+    此时跳过会话检查——恢复动作由 gateway 自己发起，上报本来就投递得到。
+    两种入口都会把期望状态记为 running：用户要求运行，或者用户之前要求过、现在由 gateway 代为拉起。
     """
     from tools.watchers import load_adapter
-    from tools.watchers.spool import state_dir, write_route
+    from tools.watchers.spool import DESIRED_RUNNING, state_dir, write_desired, write_route
     from hermes_constants import get_hermes_home
 
-    refusal = _delivery_refusal()
-    if refusal:
-        return _refusal(refusal)
+    if route is None:
+        refusal = _delivery_refusal()
+        if refusal:
+            return _refusal(refusal)
+        route = _session_route()
     try:
         load_adapter(kind)
     except NotImplementedError:
@@ -315,8 +322,9 @@ def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
         return _refusal(str(exc), kind=kind)
     directory = state_dir(get_hermes_home(), kind)
     live = _liveness(directory)
-    # 进程还在（包括心跳过期）就不重复启动，直接返回现状。
+    # 进程还在（包括心跳过期）就不重复启动，直接返回现状；用户明确要它运行，期望状态照记。
     if live["state"] in ("running", "stale"):
+        write_desired(directory, DESIRED_RUNNING, kind)
         return _result(ok=True, action="start", already_running=True, **_summary(kind, live))
     token = channel_token(config, kind)
     try:
@@ -327,7 +335,8 @@ def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
     while time.monotonic() < deadline:
         live = _liveness(directory)
         if live["state"] == "running" and live["status"].get("pid") == process.pid:
-            write_route(directory, _session_route())
+            write_route(directory, route)
+            write_desired(directory, DESIRED_RUNNING, kind)
             return _result(ok=True, action="start", **_summary(kind, live),
                            note=f"Its reports arrive as one [WATCHER {kind}] line: answer it here, then end "
                                 "the turn. Do not resume or re-poll anything.")
@@ -344,8 +353,12 @@ def _start(kind: str, config: dict[str, Any], **_: Any) -> str:
 
 
 def _stop(kind: str, **_: Any) -> str:
-    """停止 watcher：先发 SIGTERM，最多等 STOP_WAIT_S，仍在运行则发 SIGKILL；最后把状态文件写成 stopped。"""
-    from tools.watchers.spool import process_alive, read_status, state_dir, write_status
+    """停止 watcher：先发 SIGTERM，最多等 STOP_WAIT_S，仍在运行则发 SIGKILL；最后把状态文件和期望状态都写成 stopped。
+
+    中文：期望状态（desired.json）与状态文件（status.json）一起改成 stopped，gateway 下次启动时
+    才不会把它重新拉起来。daemon 不在运行时只改期望状态与状态文件，不发信号。
+    """
+    from tools.watchers.spool import DESIRED_STOPPED, process_alive, read_status, state_dir, write_desired, write_status
     from hermes_constants import get_hermes_home
 
     directory = state_dir(get_hermes_home(), kind)
@@ -353,6 +366,7 @@ def _stop(kind: str, **_: Any) -> str:
     # 本来就没在运行：只把状态文件纠正为 stopped。
     if live["state"] not in ("running", "stale"):
         write_status(directory, state="stopped")
+        write_desired(directory, DESIRED_STOPPED, kind)
         return _result(ok=True, action="stop", kind=kind, watcher_id=f"watcher-{kind}", state="stopped",
                        was_running=False)
     status = read_status(directory)
@@ -374,8 +388,59 @@ def _stop(kind: str, **_: Any) -> str:
             pass
         how = "killed"
     write_status(directory, state="stopped", stop_reason=f"watcher stop ({how})")
+    write_desired(directory, DESIRED_STOPPED, kind)
     return _result(ok=True, action="stop", kind=kind, watcher_id=f"watcher-{kind}", state="stopped",
                    was_running=True, by=how)
+
+
+def restore_watchers(home: Any, config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Bring back, after a gateway restart, the watchers the user left running. One result per kind.
+
+    中文：gateway 启动就绪后调用（``gateway/run_watcher_restore.py``），逐个 kind 处理：
+    - 期望状态是 running 且进程还活着：跳过（``"running"``），不重复拉起；
+    - 期望状态是 running 且进程已不在（重启时被 cgroup 清理杀掉，或机器重启）：按 route.json 里
+      保存的原路由重新拉起（``"restored"``），路由原样保留，所以上报仍然唤醒原来的会话；
+    - 还没有期望状态文件、但 daemon 正活着且状态为 running：这是本功能上线前启动的 watcher，
+      补记为 running（``"adopted"``），下次重启才会被恢复；
+    - 其余情况（期望状态是 stopped，或从未表达过且进程也不在）：``"skipped"``。
+    单个 kind 的失败只记进它自己的结果（``"failed"``，带 error），绝不抛出，也不影响其它 kind。
+    返回的每个结果只含 kind、outcome、pid 和错误文字，不含任何凭据。
+    """
+    from tools.watchers.spool import all_kind_dirs, state_dir
+
+    config = _config() if config is None else config
+    results: list[dict[str, Any]] = []
+    for name in sorted(d.name for d in all_kind_dirs(home)):
+        try:
+            state_dir(home, name)  # not a kind's directory (an invalid name): nothing to restore there
+        except ValueError:
+            continue
+        try:
+            results.append(_restore_one(home, config, name))
+        except Exception as exc:  # one kind must never stop the others, nor the gateway's startup
+            results.append({"kind": name, "outcome": "failed", "error": type(exc).__name__})
+    return results
+
+
+def _restore_one(home: Any, config: dict[str, Any], kind: str) -> dict[str, Any]:
+    """``restore_watchers`` 对单个 kind 的处理：各 outcome 的含义见该函数的中文说明。"""
+    from tools.watchers.spool import DESIRED_RUNNING, read_desired, read_route, state_dir, write_desired
+
+    directory = state_dir(home, kind)
+    live = _liveness(directory)
+    pid = live["status"].get("pid")
+    if read_desired(directory) != DESIRED_RUNNING:
+        if not (directory / "desired.json").exists() and live["state"] == "running":
+            write_desired(directory, DESIRED_RUNNING, kind)  # started before this file existed: the user wants it up
+            return {"kind": kind, "outcome": "adopted", "pid": pid}
+        return {"kind": kind, "outcome": "skipped", "pid": pid}
+    if live["state"] in ("running", "stale"):
+        return {"kind": kind, "outcome": "running", "pid": pid}  # never a second daemon of the same kind
+    # 按 route.json 里保存的原路由重新拉起：跳过“当前会话能否接收上报”的检查，路由原样保留。
+    started = json.loads(_start(kind, config, route=read_route(directory)))
+    if started.get("ok"):
+        return {"kind": kind, "outcome": "restored", "pid": started.get("pid")}
+    return {"kind": kind, "outcome": "failed", "error": str(started.get("error") or "the watcher did not start")}
 
 
 def _status(kind: str, **_: Any) -> str:

@@ -3,6 +3,9 @@
 ``<hermes home>/watchers/<kind>/`` holds:
 
     route.json     who to wake (written by ``watcher_tool`` at start; session ids only, no secrets)
+    desired.json   what the user asked for: ``running`` (last action was ``start``) or ``stopped``.
+                   Read by the gateway at boot to bring back a daemon a restart killed
+                   (``restore_watcher_daemons``); it is the intent, ``status.json`` the fact
     status.json    the daemon's pid, state and heartbeat (rewritten in place)
     events.jsonl   one brain-layer event per line, appended by the daemon, read by the gateway
     daemon.log     the daemon's stderr (errors only; never holds a credential)
@@ -14,8 +17,10 @@ that window and never replays a whole day of old events.
 
 【中文说明】
 职责：watcher daemon 与 gateway 之间仅靠文件交换事件的“缓冲区”，不使用其它 IPC。
-目录 ``<hermes home>/watchers/<kind>/`` 下有四个文件：
+目录 ``<hermes home>/watchers/<kind>/`` 下有这些文件：
     route.json     唤醒谁——启动时由 watcher_tool 写入，只含会话标识，不含密钥
+    desired.json   用户的期望状态：``running``（最近一次是 start）或 ``stopped``（最近一次是 stop）。
+                   gateway 启动时据此恢复被重启杀掉的 daemon；它记录“意图”，status.json 记录“事实”
     status.json    daemon 的 pid、状态与心跳（原地覆盖）
     events.jsonl   需要主会话处理的事件，daemon 逐行追加，gateway 读取
     daemon.log     daemon 的 stderr（只记错误，不含凭据）
@@ -177,6 +182,29 @@ def read_route(directory: Path) -> dict[str, Any]:
 
 def write_route(directory: Path, route: dict[str, Any]) -> None:
     write_json(directory / "route.json", route)
+
+
+# 期望状态的两种取值：running（用户要求运行）/ stopped（用户要求停止）。
+DESIRED_RUNNING = "running"
+DESIRED_STOPPED = "stopped"
+
+
+def read_desired(directory: Path) -> str:
+    """``"running"`` / ``"stopped"`` / ``""`` (no desired.json yet, or an unreadable one).
+
+    中文：读某个 kind 的期望状态。文件不存在（这个版本之前启动的 watcher）或损坏时返回空串，
+    调用方据此区分“用户没表达过”与“用户要求停止”。
+    """
+    return str(read_json(directory / "desired.json").get("desired") or "")
+
+
+def write_desired(directory: Path, state: str, kind: str) -> None:
+    """Record what the user asked for; ``at`` is when they asked.
+
+    中文：记录用户的期望状态（running / stopped）及写入时刻。与 status.json 分开存放：
+    daemon 只写 status，永远不碰这个文件，所以 daemon 崩溃退出不会抹掉“用户要它运行”这件事。
+    """
+    write_json(directory / "desired.json", {"kind": kind, "desired": state, "at": time.time()})
 
 
 def new_event_id() -> str:

@@ -1601,6 +1601,12 @@ class GatewayStartupMixin:
                 logger.info("Resumed watcher for recovered process %s", watcher.get("session_id"))
                 if i % 100 == 99:
                     await asyncio.sleep(0)
+        # Bring back the ``watcher`` tool's daemons the restart killed (desired=running in their state
+        # directory). Off the loop and supervised, so a slow or failing start never holds up boot.
+        # 中文：恢复被重启杀掉的 watcher daemon（状态目录里 desired=running）。放线程里跑并受监督，
+        # 拉起得慢或失败都不会拖住 gateway 启动。
+        from gateway.run_watcher_restore import restore_watcher_daemons
+        self._spawn_supervised(restore_watcher_daemons, "watcher_restore", restart=False)
 
     # Long-lived supervised watchers spawned at the end of start(), in order; supervised name = method
     # name minus the leading underscore.
