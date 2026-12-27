@@ -61,6 +61,10 @@ layer escalates them without asking the small model.
 - 只读接口 ``fetch_recent_group_history(group_id, count=12)`` 通过短连接调用
   ``get_group_msg_history`` 拉取某群最近若干条消息，供 daemon 在首次收到群消息时懒加载为初始
   上下文；服务端不支持、超时或任何报错都静默返回空列表，绝不阻塞启动或影响当前消息。
+- 独立看图：收到带 ``image`` 段（有 URL）的聊天消息时，在事件进入历史 / 防抖 / 反射层之前，用
+  无上下文的小模型视觉请求（复用反射层配置，``QQ_VISION_ENABLED`` 默认开启，``QQ_VISION_MODEL``
+  可覆盖模型）把 ``[图片]`` 占位替换成 ``[图片: ≤40字描述]``；超时 8 秒、总预算 10 秒、单条最多
+  2 张、URL 内存 LRU 缓存 128 条，失败或超时静默保留 ``[图片]``。事件文本仍是纯文本。
 """
 
 from __future__ import annotations
@@ -72,7 +76,9 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from tools.watchers import vision
 
 # 有适配器了：watcher(kind="qq") 可以启动。
 AVAILABLE = True
@@ -217,6 +223,30 @@ def simple_text(message: Any, self_id: int = 0) -> tuple[str, bool]:
     return text[:TEXT_LIMIT], mentions
 
 
+def image_urls(message: Any) -> list[str | None]:
+    """OneBot 消息里的图片 URL 列表（按消息段顺序，与 ``simple_text`` 生成的 ``[图片]`` 占位一一对应）。
+
+    中文：CQ 码字符串和消息段数组都支持；``image`` 段的 ``data.url`` / CQ 参数 ``url`` 为空或不是
+    字符串时记 None（仍占一个位置，保证顺序不错位）。只负责提取，不发起任何网络请求。
+    """
+    urls: list[str | None] = []
+    if isinstance(message, str):
+        for match in _CQ_CODE.finditer(message):
+            if match.group(1) != "image":
+                continue
+            params = dict(_CQ_PARAM.findall(_cq_unescape(match.group(2))))
+            url = str(params.get("url") or "").strip()
+            urls.append(url or None)
+    elif isinstance(message, list):
+        for item in message:
+            if not isinstance(item, dict) or str(item.get("type") or "") != "image":
+                continue
+            data = item.get("data") if isinstance(item.get("data"), dict) else {}
+            url = str(data.get("url") or "").strip()
+            urls.append(url or None)
+    return urls
+
+
 def group_whitelist(raw: str | None) -> set[int] | None:
     """``QQ_ALLOWED_GROUPS`` as the set of groups that may be listened to and written to, or None
     when every group is allowed (the value is empty or ``*``).
@@ -332,6 +362,8 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
       meta 里多一个 ``recent_self_msg``（那句话和距今几分钟），reflex 据此把群友的接话上报而不是忽略。
     - 私聊：meta 带 ``channel="qq_private"``、user_id、sender_name、message_id；私信一律上报主会话。
     - 两者都在 meta 里带 ``is_owner``：发送者是不是 Koishi 本人（``QQ_OWNER_ID``）。
+    - 带图片的消息额外在 meta.images 里按顺序记录每张图片的 URL（没有 url 的记 None），供独立看图
+      模块把 ``[图片]`` 占位替换成 ``[图片: 描述]``。
     - 十香自己发出的消息（``user_id == self_id``，或 ``post_type == "message_sent"`` 的回显）不是被丢掉，
       而是成为 ``{"source": "self"}`` 事件：daemon 只把它记进该会话的历史，绝不交给小模型判定。
       私信回显看不出是发给谁的（没有 target_id / peer_id）时返回 None，不猜会话。
@@ -369,14 +401,19 @@ def normalize_event(frame: Any, self_id: int, allowed: set[int] | None, *, now: 
     sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
     name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
     is_owner = str(user_id) == owner_id()
+    images = image_urls(frame.get("message"))
     if not is_group:
         # 私信没有群号，也不套用 15 分钟窗口：每一条私信都会原样上报主会话。
-        return {"source": "chat", "text": text, "priority": 100,
-                "meta": {"channel": PRIVATE_CHANNEL, "user_id": user_id, "sender_name": name[:64],
-                         "message_id": frame.get("message_id"), "is_owner": is_owner}}
+        meta: dict[str, Any] = {"channel": PRIVATE_CHANNEL, "user_id": user_id, "sender_name": name[:64],
+                                "message_id": frame.get("message_id"), "is_owner": is_owner}
+        if images:
+            meta["images"] = images
+        return {"source": "chat", "text": text, "priority": 100, "meta": meta}
     meta = {"channel": CHANNEL, "group_id": group_id, "user_id": user_id, "sender_name": name[:64],
             "message_id": frame.get("message_id"), "mentions_bot": mentions, "is_owner": is_owner,
             "timestamp": timestamp}
+    if images:
+        meta["images"] = images
     recent_self = recent_self_message(group_id, now)
     if recent_self is not None:
         meta["recent_self_msg"] = recent_self
@@ -675,7 +712,8 @@ class QQAdapter:
 
     def __init__(self, server_url: str = "", token: str = "", *, url: str | None = None,
                  access_token: str | None = None, allowed_groups: Any = None,
-                 connect: Any = None, sleep: Any = asyncio.sleep) -> None:
+                 connect: Any = None, sleep: Any = asyncio.sleep,
+                 describe: Callable[[str], str | None] | None = None) -> None:
         del server_url, token  # another channel's URL and credential: never used here
         self.url = str(url if url is not None else os.environ.get(URL_ENV, "")).strip()
         self._token = str(access_token if access_token is not None else os.environ.get(TOKEN_ENV, "")).strip()
@@ -690,6 +728,9 @@ class QQAdapter:
             raise ValueError(f"the qq watcher needs at least one group in {GROUPS_ENV}: an empty list listens to nothing")
         self._connect = connect
         self._sleep = sleep
+        # 独立看图：describe 可注入（测试替换）；None 时第一次需要看图才按环境配置懒加载 VisionClient。
+        self._describe = describe
+        self._vision: vision.VisionClient | None = None
         self._queue: asyncio.Queue = asyncio.Queue()
         self._ws = None
         self._task: asyncio.Task | None = None
@@ -812,12 +853,49 @@ class QQAdapter:
         return fetch_recent_group_history(group_id, count, url=self.url, token=self._token)
 
     # ── events ─────────────────────────────────────────────────────────────────
+    def _vision_describe(self) -> Callable[[str], str | None] | None:
+        """返回独立看图的 describe 函数；未启用或配置不齐时返回 None（保留 ``[图片]``）。
+
+        中文：优先用构造时注入的 describe（测试替换）；否则第一次需要看图时按环境变量
+        （``QQ_VISION_ENABLED`` 默认开启、复用反射层端点、``QQ_VISION_MODEL`` 可覆盖）构造
+        ``VisionClient`` 并缓存，LRU 缓存随之跨消息复用；配置不齐返回 None，下次图片消息再试。
+        """
+        if self._describe is not None:
+            return self._describe
+        if self._vision is None:
+            self._vision = vision.client_from_env()
+        return self._vision.describe if self._vision is not None else None
+
+    async def _enrich_images(self, event: dict[str, Any]) -> dict[str, Any]:
+        """在事件进入历史 / 防抖 / 反射层之前，把 ``[图片]`` 替换为 ``[图片: 描述]``（仍是纯文本）。
+
+        中文：只处理 source="chat" 且 meta.images 非空的事件；在工作线程里发独立无上下文视觉请求，
+        总预算 ``ENRICH_TIMEOUT_S``（10 秒）；超时、异常、描述为空都静默返回原事件（保留 ``[图片]``），
+        绝不阻塞或打断消息主流程。
+        """
+        raw_meta = event.get("meta")
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        images = meta.get("images")
+        if event.get("source") != "chat" or not isinstance(images, list) or not images:
+            return event
+        describe = self._vision_describe()
+        if describe is None:
+            return event
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(vision.enrich_event, event, describe),
+                timeout=vision.ENRICH_TIMEOUT_S,
+            )
+        except Exception:  # noqa: BLE001 —— 看图只是增强项，任何失败都按原消息继续
+            return event
+
     async def next_event(self) -> dict[str, Any]:
         """The next whitelisted group message as ``{"source", "text", "priority", "meta"}``, or the
         one ``error`` event when the server refuses the connection.
 
         中文：阻塞到队列里有可上报的事件再返回。白名单外、非群消息、自己发的帧在这里被
-        normalize_event 过滤掉并跳过，继续等下一帧。
+        normalize_event 过滤掉并跳过，继续等下一帧；带图片的聊天消息在返回前补看图描述，
+        事件文本仍是纯文本。
         """
         while True:
             item = await self._queue.get()
@@ -825,7 +903,7 @@ class QQAdapter:
                 return dict(item.event)
             event = normalize_event(item, self._self_id, self._groups)
             if event is not None:
-                return event
+                return await self._enrich_images(event)
 
     # ── speaking ────────────────────────────────────────────────────────────────
     async def present(self, reply: dict[str, Any], *, pet: bool = False) -> bool:

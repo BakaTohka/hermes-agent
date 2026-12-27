@@ -15,9 +15,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
-from tools.watchers import qq, reflex
+from tools.watchers import qq, reflex, vision
 from tools.watchers.daemon import (GROUP_MESSAGES_KEEP, GROUP_MESSAGES_LIMIT, WatcherDaemon,
                                    qq_batch_size, qq_batch_wait_s, qq_mention_wait_s)
 from tools.watchers.spool import read_events
@@ -1150,3 +1151,209 @@ async def test_group_context_keeps_forty_messages_and_trims_to_twenty_eight(tmp_
     assert [m["role"] for m in messages] == ["user", "assistant"] * 14
     assert json.loads(messages[0]["content"])["text"] == "第7句", "最早的 7 轮被整轮裁掉"
     assert json.loads(messages[-2]["content"])["text"] == "第20句"
+
+
+# ── 独立看图：无上下文小模型描述内嵌 [图片: 描述]，失败静默回退 ──────────────────────
+_IMG1 = "https://img.example.test/a.jpg"
+_IMG2 = "https://img.example.test/b.jpg"
+_IMG3 = "https://img.example.test/c.jpg"
+
+
+def _vision_client(handler, *, cache_size: int = vision.CACHE_SIZE) -> vision.VisionClient:
+    """用 httpx.MockTransport 构造视觉客户端（不发真实网络请求）。"""
+    return vision.VisionClient("https://api.example.test/v1/", "test-key", "vision-model",
+                               transport=httpx.MockTransport(handler), cache_size=cache_size)
+
+
+def _ok_vision_handler(content: str, calls: list[dict] | None = None):
+    """返回固定描述的 MockTransport 处理函数，并把请求体 / 头 / 地址记进 calls。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if calls is not None:
+            calls.append({"url": str(request.url), "headers": dict(request.headers), "body": body})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return handler
+
+
+def test_image_urls_align_with_image_placeholders_and_attach_meta_images():
+    """图片 URL 按消息段顺序提取，与 [图片] 占位一一对应；只有带图消息才写 meta.images。"""
+    segments = [
+        {"type": "text", "data": {"text": "看"}},
+        {"type": "image", "data": {"url": _IMG1}},
+        {"type": "image", "data": {"file": "no-url.jpg"}},
+        {"type": "face", "data": {"id": "1"}},
+        {"type": "image", "data": {"url": _IMG2}},
+    ]
+    assert qq.image_urls(segments) == [_IMG1, None, _IMG2]
+    cq = f"hi[CQ:image,file=a.jpg,url={_IMG1}][CQ:face,id=1][CQ:image,file=b.jpg]"
+    assert qq.image_urls(cq) == [_IMG1, None]
+
+    frame = _group_frame("看", message=segments)
+    event = qq.normalize_event(frame, _BOT, {_GROUP})
+    assert event["text"] == "看[图片][图片][表情][图片]"
+    assert event["meta"]["images"] == [_IMG1, None, _IMG2]
+
+    private = qq.normalize_event(
+        _private_frame("图", message=[{"type": "text", "data": {"text": "图"}},
+                                      {"type": "image", "data": {"url": _IMG1}}]), _BOT, {_GROUP})
+    assert private["text"] == "图[图片]" and private["meta"]["images"] == [_IMG1]
+    # 纯文本消息不增加 images 键，事件 meta 形状保持不变。
+    assert "images" not in qq.normalize_event(_group_frame("纯文字"), _BOT, {_GROUP})["meta"]
+
+
+def test_vision_request_is_stateless_and_embeds_description():
+    """视觉请求只有固定 system + 当前图片，不带聊天历史；成功时把 [图片] 替换成 [图片: 描述]。"""
+    calls: list[dict] = []
+    client = _vision_client(_ok_vision_handler("一只橘猫趴在键盘上", calls))
+    assert client.describe(_IMG1) == "一只橘猫趴在键盘上"
+    assert len(calls) == 1
+    req = calls[0]
+    assert req["url"] == "https://api.example.test/v1/chat/completions"
+    assert req["headers"]["authorization"] == "Bearer test-key"
+    body = req["body"]
+    assert body["model"] == "vision-model" and body["stream"] is False
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    assert "40" in body["messages"][0]["content"] and "中文" in body["messages"][0]["content"]
+    assert {"type": "image_url", "image_url": {"url": _IMG1}} in body["messages"][1]["content"]
+
+    event = {"source": "chat", "text": "看看[图片]", "priority": 100,
+             "meta": {"channel": "qq_group", "group_id": _GROUP, "images": [_IMG1]}}
+    enriched = vision.enrich_event(event, client.describe)
+    assert enriched["text"] == "看看[图片: 一只橘猫趴在键盘上]"
+    assert event["text"] == "看看[图片]", "不改原事件"
+
+
+def test_vision_failures_fall_back_to_placeholder():
+    """HTTP 错误、空应答、无法解析或网络异常都返回 None，调用方保留原 [图片]。"""
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("network down")
+
+    cases = [
+        lambda request: httpx.Response(500, json={}),
+        lambda request: httpx.Response(200, json={"choices": []}),
+        lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "   "}}]}),
+        boom,
+    ]
+    for handler in cases:
+        client = _vision_client(handler)
+        assert client.describe(_IMG1) is None
+        event = {"source": "chat", "text": "图[图片]", "priority": 100,
+                 "meta": {"channel": "qq_group", "images": [_IMG1]}}
+        assert vision.enrich_event(event, client.describe)["text"] == "图[图片]"
+
+    # 自定义 describe 抛异常也只回退占位，不打断主流程。
+    assert vision.enrich_text("图[图片]", [_IMG1], lambda url: (_ for _ in ()).throw(RuntimeError("boom"))) == "图[图片]"
+
+
+def test_vision_cache_dedups_same_url_and_evicts_lru():
+    """同一 URL 的成功描述命中缓存不再请求；小容量缓存按最久未用淘汰。"""
+    calls: list[dict] = []
+    client = _vision_client(_ok_vision_handler("一只猫", calls))
+    assert client.describe(_IMG1) == "一只猫" and client.describe(_IMG1) == "一只猫"
+    assert len(calls) == 1
+    event = {"source": "chat", "text": "[图片]", "priority": 100,
+             "meta": {"channel": "qq_group", "images": [_IMG1]}}
+    assert vision.enrich_event(event, client.describe)["text"] == "[图片: 一只猫]"
+    assert len(calls) == 1, "第二次消息命中缓存"
+    assert client.describe(_IMG2) == "一只猫" and len(calls) == 2
+
+    calls.clear()
+    tiny = _vision_client(_ok_vision_handler("猫", calls), cache_size=1)
+    tiny.describe(_IMG1)
+    tiny.describe(_IMG2)
+    tiny.describe(_IMG1)
+    assert len(calls) == 3, "容量 1 时前一张被淘汰，再出现需重新请求"
+
+
+def test_vision_caps_at_first_two_images():
+    """单条消息最多解析前两张图；没有 URL 的图片也占名额，其余保留 [图片]。"""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        url = body["messages"][1]["content"][1]["image_url"]["url"]
+        calls.append(url)
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"图-{url.rsplit('/', 1)[-1]}"}}]})
+
+    client = _vision_client(handler)
+    event = {"source": "chat", "text": "[图片][图片][图片]", "priority": 100,
+             "meta": {"channel": "qq_group", "images": [_IMG1, _IMG2, _IMG3]}}
+    assert vision.enrich_event(event, client.describe)["text"] == "[图片: 图-a.jpg][图片: 图-b.jpg][图片]"
+    assert calls == [_IMG1, _IMG2]
+
+    calls.clear()
+    client = _vision_client(handler)
+    event["meta"]["images"] = [None, _IMG2, _IMG3]
+    assert vision.enrich_event(event, client.describe)["text"] == "[图片][图片: 图-b.jpg][图片]"
+    assert calls == [_IMG2], "第一张没有 URL 也占一个名额"
+
+
+def test_vision_config_defaults_on_reuses_reflex_and_supports_model_override(monkeypatch):
+    """QQ_VISION_ENABLED 默认开启；端点 / key / 模型复用反射层，QQ_VISION_MODEL 可覆盖。"""
+    for name in (vision.VISION_ENABLED_ENV, vision.VISION_MODEL_ENV,
+                 vision.VISION_BASE_URL_ENV, vision.VISION_API_KEY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    endpoint = {"base_url": "https://api.example.test/v1/", "api_key": "rk", "model": "small"}
+    monkeypatch.setattr(reflex, "resolve_endpoint", lambda *a, **k: dict(endpoint))
+
+    config = vision.resolve_vision_config()
+    assert config == {"base_url": "https://api.example.test/v1", "api_key": "rk", "model": "small"}
+    assert vision.vision_enabled() is True
+    assert vision.client_from_env() is not None
+
+    monkeypatch.setenv(vision.VISION_MODEL_ENV, "vl-model")
+    assert vision.resolve_vision_config()["model"] == "vl-model"
+    assert vision.resolve_vision_config()["base_url"] == "https://api.example.test/v1"
+
+    monkeypatch.setenv(vision.VISION_ENABLED_ENV, "false")
+    assert vision.vision_enabled() is False and vision.resolve_vision_config() is None
+    assert vision.client_from_env() is None
+    monkeypatch.setenv(vision.VISION_ENABLED_ENV, "0")
+    assert vision.resolve_vision_config() is None
+
+    # 开关打开但反射层端点解析失败：不启用、不报错，保留 [图片]。
+    monkeypatch.setenv(vision.VISION_ENABLED_ENV, "true")
+    monkeypatch.delenv(vision.VISION_MODEL_ENV, raising=False)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no endpoint")
+
+    monkeypatch.setattr(reflex, "resolve_endpoint", broken)
+    assert vision.resolve_vision_config() is None and vision.client_from_env() is None
+
+
+@pytest.mark.asyncio
+async def test_adapter_enriches_image_event_to_plain_text_and_times_out_safely(monkeypatch):
+    """适配器在事件返回前内嵌描述（纯文本），超时则静默保留 [图片]。"""
+    frame = _group_frame("看", message=[{"type": "text", "data": {"text": "看"}},
+                                        {"type": "image", "data": {"url": _IMG1}}])
+    adapter = qq.QQAdapter(url="ws://127.0.0.1:1", access_token="t", allowed_groups={_GROUP},
+                           describe=lambda url: "一只猫" if url == _IMG1 else None)
+    adapter._self_id = _BOT
+    adapter._queue.put_nowait(frame)
+    event = await asyncio.wait_for(adapter.next_event(), 5)
+    assert event["source"] == "chat" and event["text"] == "看[图片: 一只猫]"
+    # 进入历史 / 反射层的是纯文本 JSON，不含多模态结构。
+    payload = json.loads(reflex.group_message_json(event))
+    assert payload["text"] == "看[图片: 一只猫]" and isinstance(event["text"], str)
+
+    # 视觉调用超过总预算：返回原事件，[图片] 原样保留。
+    def blocking_describe(url: str) -> str | None:
+        time.sleep(0.2)
+        return "太慢了"
+
+    monkeypatch.setattr(vision, "ENRICH_TIMEOUT_S", 0.02)
+    slow_adapter = qq.QQAdapter(url="ws://127.0.0.1:1", access_token="t", allowed_groups={_GROUP},
+                                describe=blocking_describe)
+    slow_adapter._self_id = _BOT
+    slow_adapter._queue.put_nowait(frame)
+    timed_out = await asyncio.wait_for(slow_adapter.next_event(), 5)
+    assert timed_out["text"] == "看[图片]"
+
+    # 未启用看图（client_from_env 返回 None）：同样保留 [图片]，且不尝试视觉请求。
+    monkeypatch.setattr(vision, "client_from_env", lambda *a, **k: None)
+    off_adapter = qq.QQAdapter(url="ws://127.0.0.1:1", access_token="t", allowed_groups={_GROUP})
+    off_adapter._self_id = _BOT
+    off_adapter._queue.put_nowait(frame)
+    assert (await asyncio.wait_for(off_adapter.next_event(), 5))["text"] == "看[图片]"
