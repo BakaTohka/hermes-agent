@@ -411,6 +411,7 @@ GROUP_SYSTEM_PROMPT = (
     "你绝不替十香在群里发言。\n"
     "群里有其他群友，也有 Koishi 本人（QQ 号 3296434703，群昵称 C1all0）："
     "消息里 sender 标成 Koishi(...) 或 is_owner 为 true 的就是 Koishi 本人，其余都是其他群友。\n"
+    "群友称呼「恰喽」「恰罗」「ciallo」「C1all0」均指 Koishi 本人。\n"
     "每条 user 消息都是一个精简 JSON 事件："
     "{\"type\":\"group_msg\",\"group_id\":\"<群号>\",\"time\":\"<HH:MM>\",\"user_id\":\"<QQ号>\",\"sender\":\"<昵称(QQ号)>\","
     "\"is_owner\":false,\"mentions_bot\":false,\"text\":\"<原话>\"} 表示一条群消息，"
