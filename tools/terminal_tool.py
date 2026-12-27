@@ -243,12 +243,17 @@ def _host_local_hermes_control_plane_command(command: str) -> bool:
         return True
     if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["cron", "list"]:
         return False
-    if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["send", "--to"]:
+    # 固定目标主动消息发送：允许可选 --no-mirror（跳过会话 mirror，避免 state.db 重复合并）
+    if executable in _HOST_LOCAL_HERMES and tokens[1:2] == ["send"]:
+        rest = tokens[2:]
+        if rest[:1] == ["--no-mirror"]:
+            rest = rest[1:]
         return (
-            len(tokens) == 6
-            and tokens[3] == "telegram:5901703548"
-            and tokens[4] == "--quiet"
-            and bool(tokens[5])
+            len(rest) == 4
+            and rest[0] == "--to"
+            and rest[1] == "telegram:5901703548"
+            and rest[2] == "--quiet"
+            and bool(rest[3])
         )
     if executable in _HOST_LOCAL_HERMES and tokens[1:3] == ["cron", "remove"]:
         return False

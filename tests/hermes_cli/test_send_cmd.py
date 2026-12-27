@@ -134,6 +134,24 @@ def whatsapp_bridge(monkeypatch):
 
 _GROUP = "whatsapp:120363000000000000@g.us"
 
+def test_no_mirror_flag_sets_mirror_false_in_tool_args(monkeypatch, fake_tool):
+    """CLI 的 --no-mirror 必须转换为 tool_args["mirror"] = False。"""
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(_parse(["--to", "telegram:12345", "--no-mirror", "--quiet", "hello"]))
+    assert exc.value.code == 0
+    assert fake_tool.calls[0]["mirror"] is False
+
+
+def test_default_send_does_not_set_mirror_key(monkeypatch, fake_tool):
+    """未传 --no-mirror 时不写入 mirror 键，保持既有调用形态。"""
+    monkeypatch.setattr(send_cmd, "_load_hermes_env", lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        send_cmd.cmd_send(_parse(["--to", "telegram:12345", "--quiet", "hello"]))
+    assert exc.value.code == 0
+    assert "mirror" not in fake_tool.calls[0]
+
+
 @pytest.mark.parametrize("argv", [
     ["--to", "telegram", "--mention", "15550000001", "hello"],
     ["--to", _GROUP, "--mention", "not-a-phone", "hello"],

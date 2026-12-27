@@ -246,6 +246,9 @@ def cmd_send(args: argparse.Namespace) -> None:
     tool_args = {"action": "send", "target": target, "message": message}
     if mentions:
         tool_args["mentions"] = mentions
+    # --no-mirror：显式告知 send_message_tool 跳过会话 mirror（不向 state.db 写 assistant 行）
+    if getattr(args, "no_mirror", False):
+        tool_args["mirror"] = False
     result = send_message_tool(tool_args)
     sys.exit(_emit_result(result, json_mode=getattr(args, "json", False), quiet=getattr(args, "quiet", False)))
 
@@ -268,6 +271,8 @@ _SEND_ARGUMENTS = (
     (("-l", "--list"), dict(dest="list_targets", action="store_true", default=False,
                             help="List available targets. Optional positional filter: `hermes send --list telegram`.")),
     (("-q", "--quiet"), dict(action="store_true", default=False, help="Suppress stdout on success (exit code only).")),
+    (("--no-mirror",), dict(action="store_true", default=False, help=(
+        "Skip mirroring the sent message into the target's active session (no assistant row in state.db)."))),
     (("--json",), dict(action="store_true", default=False, help="Emit raw JSON result instead of human-readable output.")),
 )
 
