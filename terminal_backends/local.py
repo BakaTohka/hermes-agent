@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent.runtime_cwd import process_cwd
+from agent.subagent_sandbox import LOCAL_MEMORY_MAX_BYTES, local_memory_cap_active, memory_capped_argv
 from agent.turn_lineage import mark_turn_child_env
 from hermes_constants import get_process_hermes_home
 from hermes_constants_scratch import subtree_touched_since, written_since
@@ -1350,7 +1351,8 @@ def _warn_foreground_scope_degraded(detail: str) -> None:
     logger.warning("%s; %s", detail, _FOREGROUND_DEGRADED_CONSEQUENCE)
 
 
-def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str], str | None, dict]":
+def _foreground_scope_argv(args: list[str], run_env: dict,
+                           *, memory_max_bytes: int | None = None) -> "tuple[list[str], str | None, dict]":
     """Wrap *args* in a transient ``systemd-run --user --scope`` when this process is the
     supervised gateway on Linux.
 
@@ -1359,7 +1361,8 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str], 
     (``systemd_user_bus_env``) so a system-level unit without login variables can still
     reach the manager, and a later spawn that skipped them would fail where the probe
     succeeded. Every helper used here fails closed, so a fallback leaves the command
-    unwrapped (``unit_name is None``).
+    unwrapped (``unit_name is None``). ``memory_max_bytes`` pins an exact MemoryMax on the
+    scope (local-subagent 2 GiB cap); without it foreground scopes keep no worker cap.
     """
     if _IS_WINDOWS:
         return args, None, run_env
@@ -1393,10 +1396,12 @@ def _foreground_scope_argv(args: list[str], run_env: dict) -> "tuple[list[str], 
     # Random, not a counter: a scope leaked past a restart must not collide with a later
     # gateway that reuses the same PID ("Unit ... already exists").
     suffix = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    # Own cgroup only, no worker MemoryMax: a foreground build may legitimately need
-    # more than the background cap; the isolation alone protects the gateway.
-    scoped = systemd_scope._build_systemd_scope_argv(inner, unit_suffix=suffix, prefix=_FOREGROUND_SCOPE_PREFIX,
-                                                     memory_max=False)
+    # Own cgroup only, no worker MemoryMax by default: a foreground build may legitimately
+    # need more than the background cap; the isolation alone protects the gateway. A local
+    # subagent passes memory_max_bytes=2 GiB to pin the exact cap on this same scope.
+    scoped = systemd_scope._build_systemd_scope_argv(
+        inner, unit_suffix=suffix, prefix=_FOREGROUND_SCOPE_PREFIX,
+        memory_max=False, memory_max_bytes=memory_max_bytes)
     if scoped == inner:
         _warn_foreground_scope_degraded("no systemd-run wrapper could be built")
         return args, None, run_env
@@ -1632,7 +1637,13 @@ class LocalEnvironment(BaseEnvironment):
             # Foreground parity with the background scope: an OOM/limit breach inside the
             # command must not take the gateway cgroup (and the messaging control plane)
             # down with it. See #70716.
-            scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
+            mem_cap = local_memory_cap_active()
+            scoped_args, scope_unit, run_env = _foreground_scope_argv(
+                args, run_env, memory_max_bytes=LOCAL_MEMORY_MAX_BYTES if mem_cap else None)
+            # local 子代理的 2 GiB 硬上限：有 user scope 时已写进 scope 属性；没有 scope
+            # （非 supervised gateway / 无 user bus）时用 systemd-run 或 prlimit 兜底包一层。
+            if mem_cap and scope_unit is None:
+                scoped_args = memory_capped_argv(scoped_args)
             proc = subprocess.Popen(
                 scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

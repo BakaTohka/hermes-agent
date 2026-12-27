@@ -375,5 +375,74 @@ class ContinueTest(_SandboxCase):
         self.assertIsNone(_spec(child)["sandbox"])
 
 
+class LocalMemoryCapTest(_SandboxCase):
+    """local 轨道子代理的 2 GiB 内存硬上限（agent/subagent_sandbox.py memory_capped_argv）。"""
+
+    def _local_child(self):
+        self.sb._config_default = lambda: "local"
+        self.as_child("local")
+
+    def test_main_session_is_not_capped(self):
+        argv = ["bash", "-c", "true"]
+        self.assertEqual(self.sb.memory_capped_argv(argv), argv)
+
+    def test_docker_child_is_not_capped(self):
+        argv = ["bash", "-c", "true"]
+        self.sb._config_default = lambda: "docker"
+        self.docker(True)
+        self.as_child("docker")
+        self.assertEqual(self.sb.memory_capped_argv(argv), argv)
+
+    def test_local_child_gets_systemd_scope_with_exact_2g_cap(self):
+        from unittest import mock
+
+        self._local_child()
+        with mock.patch.object(self.sb, "_systemd_system_scope_ready", return_value=True), \
+             mock.patch.object(self.sb, "_find_systemd_run", return_value="/usr/bin/systemd-run"), \
+             mock.patch.object(self.sb, "_systemd_run_no_expand_supported", return_value=True):
+            out = self.sb.memory_capped_argv(["bash", "-c", "echo hi"])
+        self.assertEqual(out[0], "/usr/bin/systemd-run")
+        self.assertIn("--scope", out)
+        self.assertIn("--quiet", out)
+        self.assertIn("--collect", out)
+        self.assertIn("--expand-environment=no", out)
+        self.assertIn(f"MemoryMax={self.sb.LOCAL_MEMORY_MAX_BYTES}", out)
+        self.assertIn("MemorySwapMax=0", out)
+        self.assertEqual(out[-3:], ["bash", "-c", "echo hi"])
+        self.assertIn("--", out)
+
+    def test_prlimit_fallback_when_systemd_unavailable(self):
+        from unittest import mock
+
+        self._local_child()
+        with mock.patch.object(self.sb, "_systemd_system_scope_ready", return_value=False), \
+             mock.patch.object(self.sb, "_find_prlimit", return_value="/usr/bin/prlimit"):
+            out = self.sb.memory_capped_argv(["bash", "-c", "true"])
+        self.assertEqual(out, ["/usr/bin/prlimit", f"--as={self.sb.LOCAL_MEMORY_MAX_BYTES}", "--", "bash", "-c", "true"])
+
+    def test_no_limiter_available_runs_unchanged(self):
+        from unittest import mock
+
+        self._local_child()
+        self.sb._WARNED.clear()
+        with mock.patch.object(self.sb, "_systemd_system_scope_ready", return_value=False), \
+             mock.patch.object(self.sb, "_find_prlimit", return_value=None):
+            argv = ["bash", "-c", "true"]
+            self.assertEqual(self.sb.memory_capped_argv(argv), argv)
+        self.assertIn("local_memory", self.sb._WARNED)
+
+    def test_user_scope_argv_carries_exact_memory_limit(self):
+        import gateway.systemd_scope as ss
+
+        out = ss._systemd_scope_argv(
+            "/usr/bin/systemd-run", "hermes-worker-test", "bash", "-c", "true",
+            memory_max_bytes=self.sb.LOCAL_MEMORY_MAX_BYTES)
+        self.assertIn(f"MemoryMax={self.sb.LOCAL_MEMORY_MAX_BYTES}", out)
+        self.assertIn("MemorySwapMax=0", out)
+        # 未指定精确上限时保持原有行为：foreground 无 MemoryMax，worker 用推导上限。
+        plain = ss._systemd_scope_argv("/usr/bin/systemd-run", "u", "bash", "-c", "true", memory_max=False)
+        self.assertFalse(any(str(x).startswith("MemoryMax=") for x in plain))
+
+
 if __name__ == "__main__":
     unittest.main()

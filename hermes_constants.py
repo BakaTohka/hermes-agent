@@ -906,6 +906,8 @@ def secure_parent_dir(path: Path) -> None:
             "normally stored under the hermes home directory instead.", parent, _INSTALL_ROOT,
         )
         return
+    if _keeps_operator_posix_acl(parent):
+        return
     with contextlib.suppress(OSError):
         os.chmod(parent, 0o700)
 
@@ -1189,6 +1191,40 @@ def _chown_to_hermes_uid(path) -> None:
         pass
 
 
+def _posix_acl_has_named_entries(path) -> bool:
+    """Return True when *path* has a POSIX access ACL with named user/group entries.
+
+    Linux ``chmod`` rewrites the ACL mask (the group class bits), which silently neutralises
+    an operator's ``setfacl -m u:hermes-sub:...`` grant; Hermes' periodic 0700 tightening
+    would therefore strip the very access the operator configured. Read the raw xattr
+    (little-endian ``posix_acl_xattr_header`` + 8-byte entries; tag 2 = ACL_USER, 8 =
+    ACL_GROUP) without needing the ``acl`` CLI installed.
+    """
+    if os.name != "posix" or not hasattr(os, "getxattr"):
+        return False
+    try:
+        raw = os.getxattr(path, "system.posix_acl_access")
+    except OSError:
+        return False
+    for offset in range(4, len(raw) - 7, 8):
+        if int.from_bytes(raw[offset:offset + 2], "little") in (2, 8):
+            return True
+    return False
+
+
+def _keeps_operator_posix_acl(path) -> bool:
+    """True when tightening *path* to 0700 would clobber an operator's named ACL.
+
+    只在属主已是 rwx、other 为 --- 时跳过：目录的组权限位是 ACL mask，不是给组的额外授权，
+    所以跳过 chmod 不会放宽原有安全边界，共享只来自管理员显式写入的命名 ACL 条目。
+    """
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return False
+    return (mode & 0o707) == 0o700 and _posix_acl_has_named_entries(path)
+
+
 def apply_secure_dir_policy(path, *, home: str | Path | None = None) -> None:
     """Apply the canonical Hermes home-directory permission policy to *path*.
 
@@ -1219,6 +1255,10 @@ def apply_secure_dir_policy(path, *, home: str | Path | None = None) -> None:
                 return
         except OSError:
             pass
+        # 宿主机管理员显式配置的命名 POSIX ACL（例如 hermes-sub 的目录穿透/读写授权）
+        # 必须保留：chmod 0700 会把 ACL mask 清零，等于撤销这些授权。
+        if _keeps_operator_posix_acl(path):
+            return
     if _container_or_chmod_skipped() and not explicit_mode:
         _chown_to_hermes_uid(path)
         return

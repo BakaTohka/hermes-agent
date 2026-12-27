@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from agent.subagent_sandbox import LOCAL_MEMORY_MAX_BYTES, local_memory_cap_active, memory_capped_argv
 
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
@@ -707,19 +708,31 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
-        gateway and its messaging control plane)."""
+        gateway and its messaging control plane).
+
+        local-subagent commands additionally get a 2 GiB MemoryMax: on the user scope when
+        one is available, else as an outer systemd-run system scope / prlimit fallback.
+        """
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+        mem_cap = local_memory_cap_active()
+        scoped = False
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
-            return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
-        if in_supervised_gateway:
-            # Under a supervisor but no private cgroup: a worker OOM can still take
-            # the whole gateway down.
+            argv = _build_systemd_scope_argv(
+                argv, unit_suffix=unit_suffix,
+                memory_max_bytes=LOCAL_MEMORY_MAX_BYTES if mem_cap else None)
+            scoped = True
+        elif in_supervised_gateway:
+            # Under a supervisor but no private cgroup: a worker OOM can still take the
+            # whole gateway down.
             logger.debug(
                 "%s background executor not isolated in a systemd scope "
                 "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
+        if mem_cap and not scoped:
+            # 没有 user scope 时的兜底：systemd-run system scope（root）或 prlimit --as。
+            argv = memory_capped_argv(argv)
         return argv
 
     @staticmethod

@@ -46,7 +46,9 @@ Two tracks (patch F, 2026-12-24): a delegate_task task may carry ``sandbox`` =
   keys and the docker socket are not visible. When the container is unusable, an EXPLICIT
   ``sandbox="docker"`` is refused (exit 125, fail closed) and the DEFAULT falls back to the
   ``subagent_user`` track below (unchanged pre-patch behaviour when that is not configured).
-- ``local``: host execution with the gateway's own privileges, no wrapping at all. For tasks
+- ``local``: host execution with the gateway's own privileges, but every terminal child process
+  is capped at 2 GiB (``LOCAL_MEMORY_MAX_BYTES``; systemd cgroup ``MemoryMax`` when available,
+  ``prlimit`` RLIMIT_AS fallback) so a runaway local command cannot OOM the host. For tasks
   that need the host (Hermes config, backups, host operations); never for untrusted code.
 
 The track is bound to the child at spawn (``child._delegate_sandbox``) and re-entered for
@@ -55,10 +57,14 @@ every child turn (``child_sandbox_scope``); outside a delegated child nothing is
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import pwd
 import shlex
+import shutil
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -74,6 +80,10 @@ _REFUSED = "refused"  # internal sentinel: an explicit docker track that cannot 
 
 _CACHE_TTL_SECS = 30.0
 _WARNED: set[str] = set()
+
+# local 轨道子代理的宿主机子进程内存硬上限：2 GiB。超出后由 cgroup OOM（或 RLIMIT_AS）
+# 只杀掉该子进程/作用域，避免拖垮网关和整台 VPS。
+LOCAL_MEMORY_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 # The track of the delegate_task child whose turn is running (None: no child, or a child spawned
 # before this patch). Same ContextVar discipline as delegation_context._DELEGATED_CHILD_CONTEXT.
@@ -280,6 +290,94 @@ def _sandbox_tmpdir(sb: dict[str, Any]) -> str:
     except OSError:
         logger.debug("subagent_sandbox: sandbox tmpdir unavailable", exc_info=True)
         return "/tmp"
+
+
+def local_memory_cap_active() -> bool:
+    """当前终端命令是否属于 local 轨道的 delegate_task 子代理（需要 2 GiB 内存硬上限）。"""
+    return effective_mode() == SANDBOX_LOCAL
+
+
+def _find_systemd_run() -> Optional[str]:
+    """定位 systemd-run：优先固定路径，再退回 PATH（NixOS 等非 FHS 布局）。"""
+    for candidate in ("/usr/bin/systemd-run", "/bin/systemd-run"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("systemd-run")
+
+
+def _find_prlimit() -> Optional[str]:
+    """定位 prlimit（util-linux）；缺失时返回 None。"""
+    for candidate in ("/usr/bin/prlimit", "/bin/prlimit"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("prlimit")
+
+
+def _systemd_system_scope_ready() -> bool:
+    """当前进程能否直接向 system manager 创建 transient scope（仅 root + systemd 启动后）。"""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return False
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    return os.path.isdir("/run/systemd/system")
+
+
+@functools.lru_cache(maxsize=8)
+def _systemd_run_no_expand_supported(binary: str) -> bool:
+    """systemd >= 254 支持 --expand-environment=no；老版本会拒绝该参数。
+
+    只探测一次（按二进制路径缓存）：子进程 argv 里可能带 ``$``，必须阻止
+    systemd-run 在交给 bash 之前自行展开变量。
+    """
+    try:
+        result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--expand-environment" in (result.stdout + result.stderr)
+
+
+def _local_memory_scope_prefix() -> Optional[list[str]]:
+    """返回 systemd-run 作用域前缀（已含 ``--``），不可用时返回 None。
+
+    用 system manager 的 ``--scope``（root 网关）而非 ``--user``：不依赖用户 D-Bus，
+    且 scope 位于 system.slice，OOM 只杀该 scope 内的子进程，不会波及网关 cgroup。
+    """
+    if not _systemd_system_scope_ready():
+        return None
+    binary = _find_systemd_run()
+    if binary is None:
+        return None
+    prefix = [binary, "--scope", "--quiet", "--collect"]
+    if _systemd_run_no_expand_supported(binary):
+        prefix.append("--expand-environment=no")
+    prefix += [
+        "--property", "MemoryAccounting=yes",
+        "--property", f"MemoryMax={LOCAL_MEMORY_MAX_BYTES}",
+        "--property", "MemorySwapMax=0",
+        "--",
+    ]
+    return prefix
+
+
+def memory_capped_argv(argv: list[str]) -> list[str]:
+    """给宿主机上跑的 local 子代理命令 argv 加上 2 GiB 内存硬上限。
+
+    只在 local 轨道子代理上下文生效；主会话、docker 轨道和普通 CLI 原样返回。
+    优先 ``systemd-run --scope -p MemoryMax=2G``（cgroup v2 物理内存硬上限，超限立刻
+    OOM 杀掉该 scope）；宿主机没有 systemd 时退回 ``prlimit --as=2G``（虚拟地址空间上限，
+    对 python/git/pytest 等正常进程无影响）。两者都不可用时只告警一次，不阻断命令。
+    """
+    if not argv or not local_memory_cap_active():
+        return argv
+    prefix = _local_memory_scope_prefix()
+    if prefix is not None:
+        return [*prefix, *argv]
+    prlimit = _find_prlimit()
+    if prlimit is not None:
+        return [prlimit, f"--as={LOCAL_MEMORY_MAX_BYTES}", "--", *argv]
+    _warn_once("local_memory", "subagent_sandbox: neither systemd-run nor prlimit is available; "
+               "local subagent commands run without the 2 GiB memory cap.")
+    return argv
 
 
 def wrap_terminal_command(command: str, cwd: str = "", workdir: Optional[str] = None) -> str:
