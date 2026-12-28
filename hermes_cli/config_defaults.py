@@ -1623,6 +1623,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cron_mode": "deny",
         "single_query_mode": "deny",
         "unattended_mode": "deny",
+        # 无人值守回合中允许常规 `git push origin main` 的仓库白名单（最小权限放行）。
+        # 条目可以是本地仓库绝对路径（或 ~ 路径），也可以是 GitHub owner/repo（校验 origin 远端）；
+        # 仅放行严格的一次非破坏性 `git push origin main`，--force/-f/--delete/--all/--mirror 等仍拒绝。
+        "unattended_git_push_repos": [],
         # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",

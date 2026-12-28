@@ -33,7 +33,8 @@ from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
-from approval.detection.remote_vcs import detect_remote_writes
+from approval.detection.remote_vcs import GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION, detect_remote_writes
+from approval.unattended_push import is_allowed_unattended_default_branch_push
 from approval.floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
     _user_deny_block_result,
@@ -875,7 +876,7 @@ def _allowlisted(command: str) -> dict:
     return allowlisted_result(rule, "; ".join(text for _, text in findings))
 
 
-def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
+def _unattended_deny(command: str, ctx: _Unattended, cwd: str | None = None) -> dict | None:
     """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
     if ctx.mode() != "deny":
         return None
@@ -895,6 +896,10 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     if ctx.person_asked:
         return None
     writes = [key for key in detect_remote_writes(command) if not _is_permanently_approved(key)]
+    # 按仓库白名单放行无人值守的常规 `git push origin main`：仅当唯一发现是该默认分支推送，
+    # 且命令严格为一次非破坏性推送、目标仓库命中 approvals.unattended_git_push_repos 时豁免。
+    if writes == [GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION] and is_allowed_unattended_default_branch_push(command, cwd):
+        writes = []
     if not writes:
         return None
     description = "; ".join(writes)
@@ -1477,15 +1482,18 @@ def check_preconfirmed_command_guards(command: str, env_type: str, has_host_acce
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False,
+                             cwd: str | None = None) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
-    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
-    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True)
+    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow.
+    ``cwd``: the command's effective working directory, used only to resolve repository-scoped
+    unattended push allowances (``approvals.unattended_git_push_repos``)."""
+    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True, cwd=cwd)
 
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
-                    use_prepared: bool) -> dict:
+                    use_prepared: bool, cwd: str | None = None) -> dict:
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 
@@ -1512,7 +1520,7 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
         if unread:
             return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
         for ctx in _unattended_contexts():
-            result = _unattended_deny(command, ctx)
+            result = _unattended_deny(command, ctx, cwd)
             if result is not None:
                 return result
         return _approved()
