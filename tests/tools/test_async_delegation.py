@@ -814,6 +814,86 @@ def test_batch_truncation_banner_marks_only_truncated_task():
     assert banner_pos > clean_pos
 
 
+def test_batch_complete_notice_is_concise_and_omits_success_transcript():
+    """批次完成通知只保留一行说明与核心信息，成功任务不再附 transcript 路径。"""
+    evt = _make_async_evt(
+        is_batch=True,
+        goals=["clean task", "second task"],
+        results=[
+            {
+                "task_index": 0,
+                "status": "completed",
+                "summary": "first summary",
+                "api_calls": 5,
+                "duration_seconds": 12.0,
+                "live_transcript": "/tmp/live/task-0.log",
+            },
+            {
+                "task_index": 1,
+                "status": "completed",
+                "summary": "second summary",
+                "api_calls": 2,
+                "duration_seconds": 3.5,
+                "live_transcript": "/tmp/live/task-1.log",
+            },
+        ],
+        total_duration_seconds=15.5,
+    )
+    text = format_process_notification(evt)
+    assert text is not None
+    assert text.startswith(
+        "[ASYNC DELEGATION BATCH COMPLETE — deleg_x1]\n"
+        "Background fan-out finished: 2 subagent(s); other units report separately."
+    )
+    for boilerplate in (
+        "A background fan-out unit you dispatched earlier",
+        "You may have moved on",
+        "If you are still waiting",
+        "Full live transcript",
+    ):
+        assert boilerplate not in text
+    assert "/tmp/live/" not in text
+    assert "Total duration: 15.5s" in text
+    assert "TASK 1/2" in text and "TASK 2/2" in text
+    assert "status=completed" in text and "api_calls=5" in text
+    assert "first summary" in text and "second summary" in text
+
+
+def test_batch_complete_notice_keeps_transcript_only_for_failed_or_truncated_task():
+    """失败/截断任务仍附 transcript 路径，成功任务不附。"""
+    evt = _make_async_evt(
+        is_batch=True,
+        goals=["ok task", "failed task", "truncated task"],
+        results=[
+            {
+                "task_index": 0,
+                "status": "completed",
+                "summary": "ok summary",
+                "live_transcript": "/tmp/live/ok.log",
+            },
+            {
+                "task_index": 1,
+                "status": "failed",
+                "error": "boom",
+                "summary": "partial summary",
+                "live_transcript": "/tmp/live/fail.log",
+            },
+            {
+                "task_index": 2,
+                "status": "completed",
+                "summary": "cut off summary",
+                "truncated": True,
+                "live_transcript": "/tmp/live/trunc.log",
+            },
+        ],
+    )
+    text = format_process_notification(evt)
+    assert text is not None
+    assert "/tmp/live/ok.log" not in text
+    assert "Full live transcript (complete tool/assistant trace): /tmp/live/fail.log" in text
+    assert "Full live transcript (complete tool/assistant trace): /tmp/live/trunc.log" in text
+
+
 def _patch_delegation_cfg(monkeypatch, model="upstage/solar-pro-4", provider="openrouter"):
     """Pin the delegation config the notice renderer reads (adapts the
     #97667 tests to the shipped implementation, which reads the configured

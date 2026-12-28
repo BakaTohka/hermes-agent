@@ -295,11 +295,10 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     unit = f"group '{group}' ({n_unit} subagent(s))" if group is not None else f"{n_unit} subagent(s)"
     lines = _preamble(
         evt,
+        # 中文：批次完成通知只保留一行事实说明，去掉冗长的英文引导语（每次回传都消耗主会话 token）；
+        # 标题行与下方的 "--- ✓ TASK i/n ... (status=...) ---" 是桌面端/取证脚本的解析锚点，格式不能改。
         f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
-        f"A background fan-out unit you dispatched earlier — {unit} — has finished; its consolidated results are "
-        "below. Any other units from the same delegate_task call report separately as they finish. You may have "
-        "moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting "
-        "on siblings, end your turn after acting on this one.",
+        f"Background fan-out finished: {unit}; other units report separately.",
         completed_at, with_goal=False)
     lines[-1] += f"   Total duration: {evt.get('total_duration_seconds', evt.get('duration_seconds', '?'))}s"
     lines += _recovery_lines(evt)
@@ -334,7 +333,9 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
             lines.append(f"(no summary — status={r_status}" + (f": {r_error}" if r_error else "") + ")")
         if r_status not in _DONE:
             lines += _auto_resume_lines(r) or _failure_recovery_lines(r)
-        if r.get("live_transcript"):
+        # 中文：成功任务的完整 transcript 路径不再回传（省 token）；只有失败/截断任务才附，
+        # 且保留旧前缀，桌面端 hydration 正则仍能原样剥离该行，不破坏现有解析。
+        if r.get("live_transcript") and (r_status not in _DONE or r_truncated):
             lines.append(f"Full live transcript (complete tool/assistant trace): {r['live_transcript']}")
         lines += _process_accounting_lines(r)
     return "\n".join(lines)
