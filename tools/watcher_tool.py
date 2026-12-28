@@ -423,7 +423,14 @@ def restore_watchers(home: Any, config: dict[str, Any] | None = None) -> list[di
 
 
 def _restore_one(home: Any, config: dict[str, Any], kind: str) -> dict[str, Any]:
-    """``restore_watchers`` 对单个 kind 的处理：各 outcome 的含义见该函数的中文说明。"""
+    """``restore_watchers`` 对单个 kind 的处理：各 outcome 的含义见该函数的中文说明。
+
+    中文：``heartbeat`` 不是频道适配器 kind，而是复用 watcher spool/desired/route 约定的常驻调度器，
+    它的恢复逻辑在 ``tools.heartbeat_tool.restore_heartbeat``（同样返回 kind/outcome/pid 结构）。
+    """
+    if kind == "heartbeat":
+        from tools.heartbeat_tool import restore_heartbeat
+        return restore_heartbeat(home)
     from tools.watchers.spool import DESIRED_RUNNING, read_desired, read_route, state_dir, write_desired
 
     directory = state_dir(home, kind)

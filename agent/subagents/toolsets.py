@@ -15,6 +15,7 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     [
         "delegate_task",  # no recursive delegation
         "watcher",  # no background channel watchers spawned from subagents
+        "heartbeat",  # no self-wakeup schedules spawned from subagents
         "clarify",  # no user interaction
         "memory",  # no writes to shared MEMORY.md
         "send_message",  # no cross-platform side effects

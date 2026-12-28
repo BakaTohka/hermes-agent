@@ -362,12 +362,32 @@ def _process_accounting_lines(r: dict) -> list:
 WATCHER_EVENT_DISPLAY_TEXT = "Watcher event"
 
 
+def format_heartbeat_event(evt: dict) -> str:
+    """One line for a heartbeat wake: ``[HEARTBEAT] {"id": ..., "at": ..., "note": ...}``.
+
+    中文：heartbeat 唤醒行的渲染。只带实际存在的 id / at / note（空列表兜底没有 at），
+    JSON 保证整行单行、换行被转义，主会话拿到的是原始 note 而不是转述。
+    """
+    payload = {}
+    for key in ("id", "at", "note"):
+        value = str(evt.get(key) or "").strip()
+        if value:
+            payload[key] = value
+    return "[HEARTBEAT] " + json.dumps(payload, ensure_ascii=False)
+
+
 def format_watcher_event(evt: dict) -> str:
     """One line for a watcher daemon's report (``tools/watchers``): the channel and what the main
     session needs to answer it. ``raw`` is what the listener said, word for word, next to the
     small model's ``intent`` / ``context``. Nothing else — no task header, no dispatch time, no
     transcript path: the daemon that wrote it is still listening, there is nothing to resume or
-    re-dispatch."""
+    re-dispatch.
+
+    中文：普通 watcher 事件仍输出 ``[WATCHER <kind>] {...}``；kind 为 heartbeat 时改用
+    ``[HEARTBEAT] {...}``，复用同一条 spool 投递链路但给主会话明确的时间唤醒标记。
+    """
+    if evt.get("kind") == "heartbeat":
+        return format_heartbeat_event(evt)
     payload = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue", "raw")
                if str(evt.get(key) or "").strip()}
     return f"[WATCHER {evt.get('kind') or 'unknown'}] " + json.dumps(payload, ensure_ascii=False)

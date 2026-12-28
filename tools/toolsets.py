@@ -43,7 +43,7 @@ _HERMES_CORE_TOOLS = [
     "todo_list", "memory",
     "session_search",
     "clarify",
-    "execute_code", "delegate_task", "watcher",
+    "execute_code", "delegate_task", "watcher", "heartbeat",
     "cronjob_manage",
     "kanban_show", "kanban_list",
     "kanban_complete", "kanban_block", "kanban_request_review",
@@ -172,6 +172,11 @@ TOOLSETS = {
     "code_execution": _ts("Run Python scripts that call tools programmatically (reduces LLM round trips)", ["execute_code"]),
     "delegation": _ts("Spawn subagents with isolated context for complex subtasks, or run a zero-token channel watcher",
                       ["delegate_task", "watcher"]),
+    "heartbeat": _ts(
+        "Zero-token personal clock: schedule self-wakeups (add/update/remove/list) and run the resident "
+        "heartbeat daemon (start/stop/status) that wakes the main session when an item is due",
+        ["heartbeat"],
+    ),
     "kanban": _ts(
         "Kanban multi-agent coordination — only active when the agent is spawned by "
         "the kanban dispatcher (HERMES_KANBAN_TASK env set). The dispatcher runs "

@@ -6,11 +6,12 @@ stops, so every watcher the user had running is gone after a ``/restart``. ``wat
 what the user asked for in ``<hermes home>/watchers/<kind>/desired.json``; at boot this module reads it
 and starts each ``running`` watcher again on the route it had (``tools.watcher_tool.restore_watchers``).
 
-中文：gateway 重启后自动恢复上次运行中的 watcher（如 watcher-qq）。daemon 虽然是脱离的宿主机进程，
+中文：gateway 重启后自动恢复上次运行中的 watcher（如 watcher-qq）与 heartbeat 调度器。daemon 虽然是脱离的宿主机进程，
 但 systemd 单元停止时的 cgroup 清理会把它一并杀掉，所以每次 /restart 后 watcher 都不在了。
 watcher 工具把用户的期望状态写进 ``<hermes home>/watchers/<kind>/desired.json``；本模块在 gateway
 启动就绪后读出它，把期望为 running、进程却已不在的 watcher 按原路由重新拉起（逐个处理的规则、
-“已存活则跳过”与单个失败隔离都在 ``tools.watcher_tool.restore_watchers``）。
+“已存活则跳过”与单个失败隔离都在 ``tools.watcher_tool.restore_watchers``）。``watchers/heartbeat``
+目录也由同一趟扫描处理，委托给 ``tools.heartbeat_tool.restore_heartbeat`` 拉起零 token 调度守护进程。
 """
 
 from __future__ import annotations

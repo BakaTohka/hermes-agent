@@ -51,6 +51,10 @@ MAX_EVENTS_BYTES = 1_000_000
 # 防止转述走样或漏掉细节。一句话远短于 RAW_LIMIT，所以原话不会丢，上限只是防止超长转写撑爆一行。
 RAW_LIMIT = 1000
 LIMITS = {"intent": 300, "context": 300, "cue": 120, "raw": RAW_LIMIT}
+# Heartbeat wake payload: id / at / note are optional and only present on heartbeat spool lines.
+# 中文：heartbeat 唤醒事件的三个可选字段（id / at / note）上限；普通 watcher 事件没有这些键，
+# 因此不影响原有事件格式与长度上限。
+HEARTBEAT_LIMITS = {"id": 80, "at": 40, "note": 600}
 
 
 def _kind_dir_name(kind: str) -> str:
@@ -219,6 +223,10 @@ def append_event(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
     """
     event = {"event_id": new_event_id(), "ts": time.time()}
     event.update({key: str(record.get(key) or "")[:limit] for key, limit in LIMITS.items()})
+    # 中文：heartbeat 事件带 id/at/note 时原样（截断后）保留；普通 watcher 事件没有这些键，格式不变。
+    for key, limit in HEARTBEAT_LIMITS.items():
+        if record.get(key) is not None:
+            event[key] = str(record.get(key) or "")[:limit]
     path = directory / "events.jsonl"
     try:
         if path.stat().st_size > MAX_EVENTS_BYTES:
@@ -271,7 +279,7 @@ def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dic
     其中 raw 是用户说出口的原文（没有原话的事件为空串），与 intent / context 的转述一并送达。
     """
     parent_session_id = str(route.get("parent_session_id") or "")
-    return {
+    event = {
         "type": "watcher_event",
         "event_id": record["event_id"],
         "kind": kind,
@@ -297,6 +305,11 @@ def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dic
         "thread_id": str(route.get("thread_id") or ""),
         "message_id": "",
     }
+    # 中文：heartbeat 唤醒事件把 id/at/note 透传到 gateway 事件里，渲染层据此输出 [HEARTBEAT] {...}。
+    for key, limit in HEARTBEAT_LIMITS.items():
+        if key in record:
+            event[key] = str(record.get(key) or "")[:limit]
+    return event
 
 
 def drain_watcher_events(home: Any, offsets: dict[str, int], put: Callable[[dict[str, Any]], None],
