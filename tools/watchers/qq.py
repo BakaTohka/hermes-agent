@@ -77,6 +77,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -130,6 +131,8 @@ HISTORY_ACTION = "get_group_msg_history"
 HISTORY_ECHO = "watcher-history"
 HISTORY_COUNT = 12
 HISTORY_TIMEOUT_S = 5.0
+# 群历史纯文本记录的时间戳固定用北京时间（UTC+8，不依赖系统 tzdata），与 reflex 的 HH:MM 口径一致。
+SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 # 断线重连退避序列（秒）/ 鉴权被拒后的重试间隔 / 握手（get_login_info 应答）超时 / 事件文本上限。
 BACKOFF_S = (1, 2, 5, 10, 30)
@@ -483,6 +486,38 @@ def history_event(frame: Any, group_id: Any, self_id: int = 0) -> dict[str, Any]
     return {"source": "chat", "text": text, "priority": 100, "meta": meta}
 
 
+def history_record(frame: Any, group_id: Any = 0, self_id: int = 0) -> dict[str, str] | None:
+    """一条 ``get_group_msg_history`` 原始消息 -> 纯文本记录 ``{"time": "HH:MM", "sender": 昵称, "text": 正文}``；
+    没有可读文本时返回 None。
+
+    中文：供 ``watcher(action="history")`` 返回给主会话的纯文本群聊记录。时间按北京时间（Asia/Shanghai）
+    格式化成 HH:MM（取自消息自带的 ``time``，缺失时用当前时间）；发送者取群名片 -> 昵称 -> QQ 号，
+    十香自己的消息（``user_id == self_id`` 或 ``post_type == "message_sent"``）写成“十香”；
+    正文用 ``simple_text`` 简化（图片等非文本段保留 ``[图片]`` 之类占位）。``group_id`` 参数只为兼容调用，
+    记录里不带群号。
+    """
+    del group_id
+    if not isinstance(frame, dict):
+        return None
+    try:
+        user_id = int(frame.get("user_id") or 0)
+    except (TypeError, ValueError):
+        user_id = 0
+    raw_message = frame.get("message")
+    if raw_message is None:
+        raw_message = frame.get("raw_message")
+    text, _ = simple_text(raw_message, self_id)
+    if not text:
+        return None
+    sender = frame.get("sender") if isinstance(frame.get("sender"), dict) else {}
+    name = str(sender.get("card") or sender.get("nickname") or "").strip() or (str(user_id) if user_id else "群友")
+    if frame.get("post_type") == "message_sent" or (self_id and user_id == self_id):
+        name = SELF_NAME
+    timestamp = event_timestamp(frame)
+    return {"time": datetime.fromtimestamp(timestamp, SHANGHAI_TZ).strftime("%H:%M"),
+            "sender": name[:64], "text": text}
+
+
 def _json_frame(raw: Any) -> dict[str, Any] | None:
     """A parsed JSON object frame, or None for anything else (binary frames, broken JSON, arrays)."""
     if not isinstance(raw, (str, bytes, bytearray)):
@@ -612,6 +647,45 @@ async def _send_frame(url: str, token: str, action: str, params: dict[str, Any],
             pass
 
 
+def fetch_group_history(group_id: Any, count: int = HISTORY_COUNT, *, url: str | None = None,
+                        token: str | None = None, timeout: float = HISTORY_TIMEOUT_S) -> list[dict[str, Any]]:
+    """Read-only: a group's recent messages from ``get_group_msg_history``; raises ``SendError`` on failure.
+
+    中文：严格版只读拉取某个群最近 ``count`` 条消息（OneBot 11 ``get_group_msg_history``，参数
+    ``group_id``、``count``），成功返回按时间从早到晚排好、最多 ``count`` 条的原始消息字典列表。
+    与 ``fetch_recent_group_history`` 的区别是失败不再静默：缺少配置、连接失败、超时、应答 status
+    不是 ok 或消息列表格式不对都抛 ``SendError``（文本只带状态码 / 异常类型，不含凭据与地址），
+    供 ``watcher(action="history")`` 明确告诉主会话为什么没拿到记录。
+    """
+    url = (os.environ.get(URL_ENV, "") if url is None else url).strip()
+    token = (os.environ.get(TOKEN_ENV, "") if token is None else token).strip()
+    if not url or not token:
+        raise SendError(f"cannot read QQ history: {URL_ENV} and {TOKEN_ENV} must both be set")
+    try:
+        group = int(group_id)
+        limit = max(1, min(int(count), 50))
+    except (TypeError, ValueError):
+        raise ValueError("the target must be a QQ group number") from None
+    frame = run_blocking(_send_frame(url, token, HISTORY_ACTION, {"group_id": group, "count": limit},
+                                     echo=HISTORY_ECHO, timeout=timeout))
+    if not isinstance(frame, dict) or frame.get("status") != "ok":
+        status = frame.get("status") if isinstance(frame, dict) else None
+        retcode = frame.get("retcode") if isinstance(frame, dict) else None
+        wording = str(frame.get("wording") or "")[:200] if isinstance(frame, dict) else ""
+        raise SendError(f"{HISTORY_ACTION} failed: status={status} retcode={retcode} wording={wording}")
+    data = frame.get("data")
+    messages = data.get("messages") if isinstance(data, dict) else data
+    if not isinstance(messages, list):
+        raise SendError(f"{HISTORY_ACTION} returned no message list")
+    items = [item for item in messages if isinstance(item, dict)]
+    # 有些 OneBot 实现会忽略 count：按 time 升序排好（从早到晚），只留最近的 limit 条；时间缺失时保持原序。
+    try:
+        items.sort(key=lambda item: float(item.get("time")))
+    except (TypeError, ValueError):
+        pass
+    return items[-limit:]
+
+
 def fetch_recent_group_history(group_id: Any, count: int = HISTORY_COUNT, *, url: str | None = None,
                                token: str | None = None, timeout: float = HISTORY_TIMEOUT_S) -> list[dict[str, Any]]:
     """Read-only: a group's recent messages from ``get_group_msg_history``; ``[]`` on any failure.
@@ -620,35 +694,12 @@ def fetch_recent_group_history(group_id: Any, count: int = HISTORY_COUNT, *, url
     OneBot 11 的 ``get_group_msg_history``（参数 ``group_id``、``count``）；服务端不支持、超时、
     鉴权失败、应答格式不对等任何异常都静默返回空列表——历史只是给群会话补初始上下文的附属品，
     绝不阻塞启动，也不影响当前消息。返回原始 OneBot 消息字典列表（按时间从早到晚，最多 ``count`` 条）；
-    调用方用 ``history_event`` 转成事件。
+    调用方用 ``history_event`` 转成事件。内部委托给严格版 ``fetch_group_history``，只是把异常吞掉。
     """
-    url = (os.environ.get(URL_ENV, "") if url is None else url).strip()
-    token = (os.environ.get(TOKEN_ENV, "") if token is None else token).strip()
-    if not url or not token:
-        return []
     try:
-        group = int(group_id)
-        limit = max(1, min(int(count), 50))
-    except (TypeError, ValueError):
-        return []
-    try:
-        frame = run_blocking(_send_frame(url, token, HISTORY_ACTION, {"group_id": group, "count": limit},
-                                         echo=HISTORY_ECHO, timeout=timeout))
+        return fetch_group_history(group_id, count, url=url, token=token, timeout=timeout)
     except Exception:
         return []
-    if not isinstance(frame, dict) or frame.get("status") != "ok":
-        return []
-    data = frame.get("data")
-    messages = data.get("messages") if isinstance(data, dict) else data
-    if not isinstance(messages, list):
-        return []
-    items = [item for item in messages if isinstance(item, dict)]
-    # 有些 OneBot 实现会忽略 count：按 time 升序排好（从早到晚），只留最近的 limit 条；时间缺失时保持原序。
-    try:
-        items.sort(key=lambda item: float(item.get("time")))
-    except (TypeError, ValueError):
-        pass
-    return items[-limit:]
 
 
 def send_message(target: Any, text: Any = None, *, segments: Any = None, path: Path | None = None) -> dict[str, Any]:

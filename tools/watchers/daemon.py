@@ -74,6 +74,9 @@ GROUP_MESSAGES_KEEP = 28
 GROUP_HISTORY_COUNT = 12
 # 懒加载整体最多等这么久（秒）：历史接口再慢也不能拖住第一条群消息，超时就当没有历史。
 GROUP_HISTORY_TIMEOUT_S = 8.0
+# 上报 JSON 里附带的最近原文条数：从该会话内存历史取最近 5 条，格式 ``HH:MM 昵称: 内容``（含图片描述），
+# 让主会话直接看到前文，不必靠小模型转述。
+RECENT_REPORT_LIMIT = 5
 
 # QQ 群攒批防抖：每个群一个 pending 队列，攒满 QQ_BATCH_SIZE 条（硬上限）或静默超过等待时间时
 # 冲刷成一条消息交给小模型。普通群聊等 QQ_BATCH_WAIT_S 秒；批里含 @ 十香 时改用短静默等待
@@ -289,11 +292,12 @@ class WatcherDaemon:
         lines.append(entry)
         del lines[:-self._reflex.RECENT_LINES]
 
-    def _history_push_self(self, key: str, text: Any) -> None:
+    def _history_push_self(self, key: str, text: Any, timestamp: Any = None) -> None:
         """把十香自己发的一句话记进该会话的历史（``[十香] <正文>``），绝不触发 decide。
 
         中文：回显和 last_sent 同步可能各报一次同一句话，所以末尾那条已经是一模一样的 [十香] 记录时
-        跳过；空文本也跳过。只写 history，不计数、不写 spool。
+        跳过；空文本也跳过。只写 history，不计数、不写 spool。timestamp 用来给该条记录写上
+        固定的 HH:MM（私聊上报附带的 recent 需要它；没有时间戳时 time 留空）。
         """
         text = " ".join(str(text or "").split())[:200]
         if not text:
@@ -302,8 +306,9 @@ class WatcherDaemon:
         if lines and lines[-1].get("source") == self._qq.SELF_SOURCE \
                 and lines[-1].get("text") == f"[{self._qq.SELF_NAME}] {text}":
             return
+        when = self._reflex.message_time({"timestamp": timestamp}) if timestamp is not None else ""
         self._history_push(key, {"source": self._qq.SELF_SOURCE,
-                                 "text": f"[{self._qq.SELF_NAME}] {text}", "zh": ""})
+                                 "text": f"[{self._qq.SELF_NAME}] {text}", "zh": "", "time": when})
 
     def _is_group_key(self, key: str) -> bool:
         """该会话键是不是 QQ 群会话（``qq_group:<群号>``）。"""
@@ -366,7 +371,85 @@ class WatcherDaemon:
         if self._is_group_key(session):
             self._append_group_self(session, text, timestamp=timestamp)
         else:
-            self._history_push_self(session, text)
+            self._history_push_self(session, text, timestamp=timestamp)
+
+    def _is_qq_key(self, key: str) -> bool:
+        """该会话键是不是 QQ 会话（群聊 ``qq_group:<群号>`` 或私聊 ``qq_private:<QQ号>``）。"""
+        return key.startswith(f"{self._reflex.QQ_CHANNEL}:") or key.startswith(f"{self._reflex.QQ_PRIVATE_CHANNEL}:")
+
+    @staticmethod
+    def _recent_line(time_text: Any, sender: Any, text: Any) -> str:
+        """把一条原始消息拼成 ``HH:MM 昵称: 内容``；空正文返回空串，缺时间/昵称时省略相应部分。
+
+        中文：正文折叠空白成一行；时间取消息固定的 HH:MM（缺失时不写前缀）；昵称缺失时只写正文。
+        """
+        body = " ".join(str(text or "").split())
+        if not body:
+            return ""
+        when = " ".join(str(time_text or "").split())
+        who = " ".join(str(sender or "").split())
+        if who:
+            return f"{when} {who}: {body}" if when else f"{who}: {body}"
+        return f"{when}: {body}" if when else body
+
+    def _recent_lines(self, key: str, *, current: dict[str, Any] | None = None,
+                      limit: int = RECENT_REPORT_LIMIT) -> list[str]:
+        """该会话内存历史里最近 ``limit`` 条原始消息，格式 ``HH:MM 昵称: 内容``（含图片描述）。
+
+        中文：供上报 JSON 的 ``recent`` 数组字段，主会话不必靠小模型转述猜前文。
+        - 群聊：解析 ``self._messages[key]`` 里 role=user 的 JSON（group_msg / group_batch / self_sent，
+          跳过 assistant 判定），按入栈顺序展开成原始消息行；当前这批消息在冲刷前已入栈，所以自然包含在内。
+        - 私聊：解析旧的 ``self._history[key]`` 条目（``[昵称(QQ号)] 正文`` + 写入时记下的 time）；
+          ``current`` 是尚未写进历史的当前事件（私聊在判定后才入历史），会补在最后。
+        - 空正文跳过，只保留最后 ``limit`` 条；没有历史时返回空列表。
+        """
+        lines: list[str] = []
+        if self._is_group_key(key):
+            for message in self._messages.get(key, []):
+                if message.get("role") != "user":
+                    continue
+                try:
+                    payload = json.loads(message.get("content") or "")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                kind = payload.get("type")
+                if kind == "group_batch":
+                    items = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+                elif kind in ("group_msg", "self_sent"):
+                    items = [payload]
+                else:
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    line = self._recent_line(item.get("time"), item.get("sender"), item.get("text"))
+                    if line:
+                        lines.append(line)
+        else:
+            for record in self._history.get(key, []):
+                if not isinstance(record, dict):
+                    continue
+                raw = " ".join(str(record.get("text") or "").split())
+                if not raw:
+                    continue
+                match = re.match(r"^\[([^\]]+)\]\s*(.*)$", raw)
+                sender, body = (match.group(1), match.group(2)) if match else ("", raw)
+                line = self._recent_line(record.get("time"), sender, body)
+                if line:
+                    lines.append(line)
+            if current is not None:
+                raw = " ".join(str(self._history_line(current) or "").split())
+                if raw:
+                    match = re.match(r"^\[([^\]]+)\]\s*(.*)$", raw)
+                    sender, body = (match.group(1), match.group(2)) if match else ("", raw)
+                    raw_meta = current.get("meta")
+                    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+                    line = self._recent_line(self._reflex.message_time(meta), sender, body)
+                    if line:
+                        lines.append(line)
+        return lines[-limit:]
 
     def _append_group_assistant(self, key: str, choice: dict[str, Any]) -> None:
         """把这一轮小模型的原始 JSON 判定作为 assistant 消息紧跟在该轮 user 后面入栈。
@@ -533,11 +616,16 @@ class WatcherDaemon:
                 self.counters["ignored"] += 1
                 outcome = "ignored"
             else:
-                self._spool.append_event(self.directory, {
+                report = {
                     "intent": choice.get("intent") or f"{source} event",
                     "context": choice.get("context") or "",
                     "cue": choice.get("cue") or "",
-                    "raw": str(event.get("text") or "")})
+                    "raw": str(event.get("text") or "")}
+                # QQ 群上报附带最近 5 条原始消息（当前这批已入 _messages，所以也包含在内），供主会话直接看前文。
+                recent = self._recent_lines(key)
+                if recent:
+                    report["recent"] = recent
+                self._spool.append_event(self.directory, report)
                 self.counters["escalate"] += 1
                 outcome = "escalate"
             self.last_error = None
@@ -672,11 +760,17 @@ class WatcherDaemon:
                 # 漏掉细节，所以原话必须另附；pet / idle / error / system 这类没有“用户原话”的事件留空。
                 # 长度上限由 spool 的 LIMITS 把关（远高于一句话的长度）。
                 raw = str(event.get("text") or "") if source in ("user", "chat") else ""
-                self._spool.append_event(self.directory, {
+                report = {
                     "intent": choice.get("intent") or f"{source} event",
                     "context": choice.get("context") or "",
                     "cue": choice.get("cue") or "",
-                    "raw": raw})
+                    "raw": raw}
+                # QQ 群聊/私聊上报附带该会话最近 5 条原始消息（私聊把当前这条尚未入历史的消息补在最后）。
+                if self._is_qq_key(key):
+                    recent = self._recent_lines(key, current=event if source in ("user", "chat") else None)
+                    if recent:
+                        report["recent"] = recent
+                self._spool.append_event(self.directory, report)
                 self.counters["escalate"] += 1
                 if source == "error":  # nobody answers an error on the channel: no thinking pose
                     await self.adapter.hold(False)
@@ -690,7 +784,10 @@ class WatcherDaemon:
         # QQ 群会话已经在上面以 user/assistant messages 续接，不再写旧的 _history 记录。
         if not is_group:
             if source in ("user", "chat"):
-                self._history_push(key, {"source": source, "text": self._history_line(event)[:200], "zh": outcome})
+                when = (self._reflex.message_time(meta)
+                        if meta.get("channel") in (self._reflex.QQ_CHANNEL, self._reflex.QQ_PRIVATE_CHANNEL) else "")
+                self._history_push(key, {"source": source, "text": self._history_line(event)[:200],
+                                         "zh": outcome, "time": when})
             if outcome == "reflex" and source in ("user", "chat"):
                 self._history_push("tohka", {"source": "tohka", "text": reply.get("ja"), "zh": reply.get("zh")})
         self.handled.append({"source": source, "outcome": outcome})

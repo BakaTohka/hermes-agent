@@ -388,8 +388,14 @@ def format_watcher_event(evt: dict) -> str:
     """
     if evt.get("kind") == "heartbeat":
         return format_heartbeat_event(evt)
-    payload = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue", "raw")
-               if str(evt.get(key) or "").strip()}
+    payload: dict[str, Any] = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue", "raw")
+                               if str(evt.get(key) or "").strip()}
+    # 中文：QQ 上报的 recent 数组（最近 5 条原文）原样放进 JSON；空列表不占位置。
+    recent = evt.get("recent")
+    if isinstance(recent, list):
+        items = [str(item).strip() for item in recent if str(item or "").strip()]
+        if items:
+            payload["recent"] = items
     return f"[WATCHER {evt.get('kind') or 'unknown'}] " + json.dumps(payload, ensure_ascii=False)
 
 

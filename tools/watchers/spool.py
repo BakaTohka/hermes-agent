@@ -51,6 +51,10 @@ MAX_EVENTS_BYTES = 1_000_000
 # 防止转述走样或漏掉细节。一句话远短于 RAW_LIMIT，所以原话不会丢，上限只是防止超长转写撑爆一行。
 RAW_LIMIT = 1000
 LIMITS = {"intent": 300, "context": 300, "cue": 120, "raw": RAW_LIMIT}
+# QQ 上报附带的最近原文（recent 数组）：最多 RECENT_LIMIT 条、每条 RECENT_ITEM_LIMIT 字，
+# 格式 ``HH:MM 昵称: 内容``；没有时事件里不出现该键，旧事件格式不变。
+RECENT_LIMIT = 5
+RECENT_ITEM_LIMIT = 300
 # Heartbeat wake payload: id / at / note are optional and only present on heartbeat spool lines.
 # 中文：heartbeat 唤醒事件的三个可选字段（id / at / note）上限；普通 watcher 事件没有这些键，
 # 因此不影响原有事件格式与长度上限。
@@ -215,6 +219,18 @@ def new_event_id() -> str:
     return "w-" + uuid.uuid4().hex[:20]
 
 
+def _clean_recent(value: Any) -> list[str]:
+    """把上报里的 ``recent`` 数组清洗成最多 ``RECENT_LIMIT`` 条、每条限长的字符串列表。
+
+    中文：不是列表时返回空列表；空串跳过；只保留最后 RECENT_LIMIT 条（越新越靠后），
+    这样主会话拿到的总是最近的原文。
+    """
+    if not isinstance(value, list):
+        return []
+    items = [str(item).strip()[:RECENT_ITEM_LIMIT] for item in value if str(item or "").strip()]
+    return items[-RECENT_LIMIT:]
+
+
 def append_event(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
     """Append one brain-layer event, capped per field, as its own line.
 
@@ -223,6 +239,10 @@ def append_event(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
     """
     event = {"event_id": new_event_id(), "ts": time.time()}
     event.update({key: str(record.get(key) or "")[:limit] for key, limit in LIMITS.items()})
+    # 中文：QQ 上报附带的最近原文数组（最多 5 条、每条限长）；为空时不写这个键。
+    recent = _clean_recent(record.get("recent"))
+    if recent:
+        event["recent"] = recent
     # 中文：heartbeat 事件带 id/at/note 时原样（截断后）保留；普通 watcher 事件没有这些键，格式不变。
     for key, limit in HEARTBEAT_LIMITS.items():
         if record.get(key) is not None:
@@ -305,6 +325,10 @@ def build_event(record: dict[str, Any], route: dict[str, Any], kind: str) -> dic
         "thread_id": str(route.get("thread_id") or ""),
         "message_id": "",
     }
+    # 中文：QQ 上报附带的最近原文数组（最多 5 条、每条限长）透传到 watcher_event；为空时不写这个键。
+    recent = _clean_recent(record.get("recent"))
+    if recent:
+        event["recent"] = recent
     # 中文：heartbeat 唤醒事件把 id/at/note 透传到 gateway 事件里，渲染层据此输出 [HEARTBEAT] {...}。
     for key, limit in HEARTBEAT_LIMITS.items():
         if key in record:

@@ -511,6 +511,49 @@ def test_fetch_recent_group_history_reads_messages_and_swallows_failures(tmp_pat
         assert qq.fetch_recent_group_history(_GROUP, 12) == []
 
 
+def test_history_record_turns_a_raw_message_into_time_sender_and_plain_text():
+    """history_record：原始消息 -> {time: HH:MM(北京时间), sender: 昵称, text: 纯文本}；图片保留占位。"""
+    frame = {"message_id": 11, "time": 1_800_000_000, "group_id": _GROUP, "user_id": 8,
+             "sender": {"card": "小红"}, "message": [{"type": "text", "data": {"text": "晚上好"}}]}
+    assert qq.history_record(frame, _GROUP) == {"time": "16:00", "sender": "小红", "text": "晚上好"}
+    picture = {"time": 1_800_000_000, "user_id": 8, "sender": {"nickname": "小红"},
+               "message": [{"type": "text", "data": {"text": "看"}}, {"type": "image", "data": {}}]}
+    picture_record = qq.history_record(picture)
+    assert picture_record is not None and picture_record["text"] == "看[图片]"
+    # 十香自己发的消息写成 十香；没昵称时退到 QQ 号；空消息 / 非字典返回 None。
+    own = {"time": 1_800_000_000, "user_id": _BOT, "sender": {"nickname": "TohkaBot"}, "message": "我刚来"}
+    own_record = qq.history_record(own, _GROUP, _BOT)
+    assert own_record is not None and own_record["sender"] == "十香"
+    bare = qq.history_record({"message": [{"type": "text", "data": {"text": "x"}}], "user_id": 9})
+    assert bare is not None and bare["sender"] == "9"
+    assert qq.history_record({"message": []}, _GROUP) is None
+    assert qq.history_record("not a frame", _GROUP) is None
+
+
+def test_fetch_group_history_raises_on_failure_while_the_lazy_reader_stays_silent(tmp_path, monkeypatch):
+    """严格版 fetch_group_history 失败抛 SendError（不含凭据）；fetch_recent_group_history 仍静默返回空列表。"""
+    bot = FakeOneBot(token=_TOKEN)
+    with served(bot):
+        _send_env(monkeypatch, bot, tmp_path)
+        bot.history = [
+            {"message_id": 2, "time": 1_800_000_060, "user_id": 8, "sender": {"nickname": "小红"},
+             "message": [{"type": "text", "data": {"text": "第二句"}}]},
+            {"message_id": 1, "time": 1_800_000_000, "user_id": 7, "sender": {"nickname": "小明"},
+             "message": [{"type": "text", "data": {"text": "第一句"}}]},
+        ]
+        assert [m["message_id"] for m in qq.fetch_group_history(_GROUP, 15)] == [1, 2]
+        bot.history_status = "failed"
+        with pytest.raises(qq.SendError, match="get_group_msg_history failed") as failed:
+            qq.fetch_group_history(_GROUP, 15)
+        assert _TOKEN not in str(failed.value)
+        assert qq.fetch_recent_group_history(_GROUP, 15) == []
+        # 缺配置：严格版抛 SendError，懒加载版仍静默。
+        monkeypatch.delenv("QQ_ONEBOT_URL")
+        with pytest.raises(qq.SendError, match="QQ_ONEBOT_URL"):
+            qq.fetch_group_history(_GROUP, 15)
+        assert qq.fetch_recent_group_history(_GROUP, 15) == []
+
+
 # ── the reflex layer: a group message is ignored or escalated, never answered ───
 def _group_event(text="有人打游戏吗", **meta):
     return {"source": "chat", "text": text, "priority": 100,
@@ -939,6 +982,61 @@ async def test_the_daemon_drops_an_ignored_group_message_and_spools_an_escalated
     assert json.loads(messages[1]["content"]) == {"act": "ignore"}
     assert json.loads(messages[3]["content"]) == {"act": "escalate", "intent": "QQ群 小明：问十香在不在",
                                                  "context": "", "cue": ""}
+
+
+@pytest.mark.asyncio
+async def test_escalated_group_report_carries_the_last_five_original_lines(tmp_path, monkeypatch):
+    """上报 [WATCHER qq] 的 JSON 带 recent 数组：该群最近 5 条原文，HH:MM 昵称: 内容（含图片描述）。"""
+    monkeypatch.setenv("HERMES_QQ_BATCH_SIZE", "1")
+    events = [dict(_group_event(f"第{n}句", sender_name="小明", user_id=7, timestamp=1_800_000_000 + n * 60))
+              for n in range(7)]
+    events[3]["text"] = "看这个[图片: 一只橘猫]"  # 独立看图后的纯文本描述也原样进 recent
+    decisions = [{"route": "ignore"}] * 6 + [
+        {"route": "escalate", "intent": "QQ群 小明(7) [group:20001]：问十香在不在", "context": "", "cue": ""}]
+    daemon = _recording_daemon(tmp_path, lambda event, recent: decisions.pop(0))
+    for event in events:
+        await daemon.handle(event)
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    assert len(records) == 1, "只有最后一条 escalate 上报"
+    recent = records[0]["recent"]
+    assert len(recent) == 5 and recent == [
+        "16:02 小明(7): 第2句", "16:03 小明(7): 看这个[图片: 一只橘猫]", "16:04 小明(7): 第4句",
+        "16:05 小明(7): 第5句", "16:06 小明(7): 第6句"], "最近 5 条原始消息，时间/昵称/正文，含图片描述"
+
+
+@pytest.mark.asyncio
+async def test_escalated_private_report_carries_recent_lines_including_the_current_message(tmp_path, monkeypatch):
+    """私聊上报同样带 recent：内存历史里最近 5 条，当前这条尚未入历史的也补在最后。"""
+    path = tmp_path / "last_sent.json"
+    monkeypatch.setattr(qq, "LAST_SENT_PATH", path)
+    decisions = [{"route": "escalate", "intent": f"QQ私信 小明(7) (private:7)", "context": "", "cue": ""} for _ in range(7)]
+    daemon = _recording_daemon(tmp_path, lambda event, recent: decisions.pop(0))
+    for n in range(7):
+        event = {"source": "chat", "text": f"私聊第{n}句", "priority": 100,
+                 "meta": {"channel": "qq_private", "user_id": 7, "sender_name": "小明", "message_id": 6007 + n,
+                          "is_owner": False, "timestamp": 1_800_000_000 + n * 60}}
+        await daemon.handle(event)
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    assert len(records) == 7
+    assert records[-1]["recent"] == [
+        "16:02 小明(7): 私聊第2句", "16:03 小明(7): 私聊第3句", "16:04 小明(7): 私聊第4句",
+        "16:05 小明(7): 私聊第5句", "16:06 小明(7): 私聊第6句"], "私聊 recent 也保留最近 5 条并包含当前消息"
+
+
+def test_spool_and_rendering_keep_the_recent_array_in_the_wake_line(tmp_path):
+    """spool 与 [WATCHER qq] 渲染都保留 recent 数组（最多 5 条）；旧事件没有 recent 时格式不变。"""
+    from agent.completion_notices.rendering import format_watcher_event
+    from tools.watchers import spool
+
+    spool.append_event(tmp_path, {"intent": "i", "raw": "r",
+                                  "recent": [f"{n:02d}:00 小明: 话{n}" for n in range(7)]})
+    records, _ = spool.read_events(tmp_path / "events.jsonl", 0)
+    assert records[0]["recent"] == [f"{n:02d}:00 小明: 话{n}" for n in range(2, 7)], "只留最近 5 条"
+    event = spool.build_event(records[0], {}, "qq")
+    payload = json.loads(format_watcher_event(event).split("] ", 1)[1])
+    assert payload["recent"] == records[0]["recent"]
+    old = spool.build_event({"event_id": "w-old", "ts": 1.0, "intent": "i"}, {}, "qq")
+    assert "recent" not in old and '"recent"' not in format_watcher_event(old)
 
 
 # ── 攒批防抖：满批硬上限 / 静默超时 / @ 十香 短静默 ────────────────────────────

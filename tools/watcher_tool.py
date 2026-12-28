@@ -35,6 +35,9 @@ from tools.registry import registry
 START_WAIT_S = 5.0
 STOP_WAIT_S = 5.0
 HEARTBEAT_STALE_S = 90.0
+# action="history" 读取群聊记录的默认条数与上限（条）。
+HISTORY_DEFAULT_LIMIT = 15
+HISTORY_MAX_LIMIT = 30
 
 WATCHER_SCHEMA: dict[str, Any] = {
     "name": "watcher",
@@ -43,16 +46,18 @@ WATCHER_SCHEMA: dict[str, Any] = {
         "It is a resident daemon, not a subagent: it answers simple touches and greetings itself "
         "and wakes you with one line, [WATCHER <kind>] {...}, for anything that needs your memory "
         "or tools. Nothing to resume: the listener stays up until stopped. "
-        "With action='send' and kind='qq' it posts one message to a QQ group or a QQ private chat."
+        "With action='send' and kind='qq' it posts one message to a QQ group or a QQ private chat. "
+        "With action='history' and kind='qq' it reads the recent messages of a QQ group."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "status", "send"],
+                "enum": ["start", "stop", "status", "send", "history"],
                 "description": "start the listener (returns at once; starting a running one changes nothing), "
-                               "stop it, report whether it is up, or send one message on QQ (kind='qq' only).",
+                               "stop it, report whether it is up, send one message on QQ, or read recent QQ "
+                               "group messages (kind='qq' only).",
             },
             "kind": {
                 "type": "string",
@@ -77,6 +82,12 @@ WATCHER_SCHEMA: dict[str, Any] = {
                 "description": "send only: OneBot 11 message segments, e.g. [{\"type\": \"at\", \"data\": {\"qq\": \"...\"}}, "
                                "{\"type\": \"reply\", \"data\": {\"id\": \"...\"}}, {\"type\": \"image\", \"data\": {\"file\": \"...\"}}]. "
                                "Sent as the message array; text, when also given, is appended as a final text segment.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "description": "history only: how many recent group messages to return (default 15, max 30).",
             },
         },
         "required": ["action", "kind"],
@@ -488,17 +499,73 @@ def _send(kind: str, target: Any, text: Any, segments: Any) -> str:
     return _result(action="send", **result)
 
 
-def watcher(action: str = "status", kind: str = "", target: Any = None, text: Any = None,
-            segments: Any = None, **kwargs: Any) -> str:
-    """``watcher(action='start'|'stop'|'status'|'send', kind=...)``: one compact JSON object.
+def _history(kind: str, target: Any, limit: Any = None) -> str:
+    """action='history'：读取 QQ 群最近若干条纯文本群聊记录（仅 kind="qq" 支持）。
 
-    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status / _send；
+    中文：target 写群号或 ``group:<id>``（与 send 一样，省略时只在群白名单恰好 1 个群时自动取它）；
+    limit 默认 15、上限 30（超过按 30 拉取，非法值拒绝）。通过 OneBot 11 的 ``get_group_msg_history``
+    只读拉取，每条返回 ``{"time": "HH:MM", "sender": 昵称, "text": 正文}``（图片等非文本段保留占位）。
+    非 qq kind、私聊目标、群不在白名单、limit 非法或服务端读取失败都转成拒绝结果（ok=False）。
+    """
+    from tools.watchers import qq
+
+    if kind != "qq":
+        return _refusal(f"Only the 'qq' watcher can read history; the '{kind}' channel has no history.", kind=kind)
+    destination = str(target or "").strip()
+    if not destination:
+        try:
+            allowed = qq.group_whitelist(os.environ.get(qq.GROUPS_ENV))
+        except ValueError as exc:
+            return _refusal(str(exc), kind=kind)
+        if allowed is None or len(allowed) != 1:
+            return _refusal("history needs target (a QQ group number or 'group:<id>'): the group whitelist "
+                            "does not hold exactly one group", kind=kind,
+                            allowed_groups=sorted(allowed) if allowed is not None else "any group")
+        destination = str(next(iter(allowed)))
+    try:
+        target_kind, group_id = qq.resolve_target(destination)
+    except ValueError as exc:
+        return _refusal(str(exc), kind=kind)
+    if target_kind != "group":
+        return _refusal("history only reads group chats: use a group number or 'group:<id>'", kind=kind)
+    try:
+        allowed = qq.group_whitelist(os.environ.get(qq.GROUPS_ENV))
+    except ValueError as exc:
+        return _refusal(str(exc), kind=kind)
+    if allowed is not None and group_id not in allowed:
+        return _refusal(f"group {group_id} is not in {qq.GROUPS_ENV}: only whitelisted groups may be read", kind=kind)
+    count = HISTORY_DEFAULT_LIMIT
+    if limit is not None and str(limit).strip() != "":
+        try:
+            count = int(str(limit).strip())
+        except (TypeError, ValueError):
+            return _refusal(f"limit must be a number between 1 and {HISTORY_MAX_LIMIT}", kind=kind)
+        if count < 1:
+            return _refusal(f"limit must be a number between 1 and {HISTORY_MAX_LIMIT}", kind=kind)
+        count = min(count, HISTORY_MAX_LIMIT)
+    try:
+        frames = qq.fetch_group_history(group_id, count)
+    except (ValueError, qq.SendError) as exc:
+        return _refusal(str(exc), kind=kind)
+    records: list[dict[str, str]] = []
+    for frame in frames:
+        record = qq.history_record(frame, group_id)
+        if record is not None:
+            records.append(record)
+    return _result(ok=True, action="history", kind="qq", group_id=group_id, count=len(records), messages=records)
+
+
+def watcher(action: str = "status", kind: str = "", target: Any = None, text: Any = None,
+            segments: Any = None, limit: Any = None, **kwargs: Any) -> str:
+    """``watcher(action='start'|'stop'|'status'|'send'|'history', kind=...)``: one compact JSON object.
+
+    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status / _send / _history；
     ValueError / OSError（非法 kind、状态目录不可读等）统一转成拒绝结果，不把异常抛给模型。
     """
     action = str(action or "status").strip().lower()
     kind = str(kind or "").strip().lower()
-    if action not in ("start", "stop", "status", "send"):
-        return _refusal(f"Unknown action '{action}'. Use start, stop, status, or send.")
+    if action not in ("start", "stop", "status", "send", "history"):
+        return _refusal(f"Unknown action '{action}'. Use start, stop, status, send, or history.")
     if not kind:
         return _refusal("watcher needs kind (the channel, e.g. 'tohka' or 'qq').")
     try:
@@ -508,6 +575,8 @@ def watcher(action: str = "status", kind: str = "", target: Any = None, text: An
             return _stop(kind)
         if action == "send":
             return _send(kind, target, text, segments)
+        if action == "history":
+            return _history(kind, target, limit)
         return _status(kind)
     except (ValueError, OSError) as exc:  # a bad kind or an unreadable state directory
         return _refusal(str(exc), kind=kind)
@@ -519,6 +588,6 @@ registry.register(
     schema=WATCHER_SCHEMA,
     handler=lambda args, **kw: watcher(action=args.get("action"), kind=args.get("kind"),
                                        target=args.get("target"), text=args.get("text"),
-                                       segments=args.get("segments")),
+                                       segments=args.get("segments"), limit=args.get("limit")),
     emoji="👁",
 )

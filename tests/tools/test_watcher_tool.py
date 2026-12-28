@@ -296,13 +296,57 @@ def test_a_sent_group_line_reaches_the_daemons_multi_turn_messages(tmp_path, mon
 
 def test_the_schema_offers_send_and_the_handler_passes_its_arguments_through(monkeypatch):
     props = registry.get_schema("watcher")["parameters"]["properties"]
-    assert props["action"]["enum"] == ["start", "stop", "status", "send"]
-    assert {"target", "text", "segments"} <= set(props) and "reserved" not in props["kind"]["description"]
+    assert props["action"]["enum"] == ["start", "stop", "status", "send", "history"]
+    assert {"target", "text", "segments", "limit"} <= set(props) and "reserved" not in props["kind"]["description"]
     assert props["segments"]["type"] == "array"
+    assert props["limit"]["type"] == "integer" and props["limit"]["maximum"] == 30
     entry = registry.get_entry("watcher")
     assert entry is not None
     result = json.loads(entry.handler({"action": "send", "kind": "tohka", "text": "x"}))
     assert result["ok"] is False and "Only the 'qq'" in result["error"]
+
+
+def test_history_reads_recent_group_messages_as_plain_text_and_enforces_limits(tmp_path, monkeypatch):
+    """action='history' 经真实 WebSocket 假服务端读取群历史：返回 time/sender/text，默认 15 条、上限 30，
+    非 qq kind / 私聊目标 / 白名单外的群 / 非法 limit / 服务端失败一律拒绝。"""
+    from tests.tools.test_watcher_qq import FakeOneBot, served
+
+    bot = FakeOneBot(token=_TOKEN_QQ)
+    with served(bot):
+        _send_env(monkeypatch, bot, tmp_path)
+        bot.history = [
+            {"message_id": 2, "time": 1_800_000_060, "user_id": 8, "sender": {"nickname": "小红"},
+             "message": [{"type": "text", "data": {"text": "第二句"}}]},
+            {"message_id": 1, "time": 1_800_000_000, "user_id": 7, "sender": {"card": "小明"},
+             "message": [{"type": "text", "data": {"text": "第一句"}}]},
+        ]
+        result = _call("history", kind="qq", target="group:20001")
+        assert result == {"ok": True, "action": "history", "kind": "qq", "group_id": 20001, "count": 2,
+                          "messages": [{"time": "16:00", "sender": "小明", "text": "第一句"},
+                                       {"time": "16:01", "sender": "小红", "text": "第二句"}]}
+        calls = [(frame["action"], frame["params"]) for frame in bot.api]
+        assert ("get_group_msg_history", {"group_id": 20001, "count": 15}) in calls, "默认拉取 15 条"
+        # limit 生效；超过 30 按上限 30 拉取。
+        limited = _call("history", kind="qq", target="20001", limit=1)
+        assert limited["count"] == 1 and limited["messages"] == [{"time": "16:01", "sender": "小红", "text": "第二句"}]
+        _call("history", kind="qq", target="20001", limit=50)
+        assert ("get_group_msg_history", {"group_id": 20001, "count": 30}) in [
+            (frame["action"], frame["params"]) for frame in bot.api], "上限 30"
+        # 白名单恰好一个群时省略 target：自动读那一个群。
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "20001")
+        assert _call("history", kind="qq")["group_id"] == 20001
+        monkeypatch.setenv("QQ_ALLOWED_GROUPS", "20001,20002")
+        # 各类拒绝：非 qq kind、私聊目标、白名单外的群、非法 limit。
+        assert "Only the 'qq'" in _call("history", kind="tohka", target="20001")["error"]
+        assert "group chats" in _call("history", kind="qq", target="private:7")["error"]
+        assert "not in QQ_ALLOWED_GROUPS" in _call("history", kind="qq", target="30003")["error"]
+        for bad in (0, -1, "abc", "1.5"):
+            assert "limit must be" in _call("history", kind="qq", target="20001", limit=bad)["error"]
+        # 服务端不支持 / 报错：返回拒绝结果，错误文本不含凭据。
+        bot.history_status = "failed"
+        failed = _call("history", kind="qq", target="20001")
+        assert failed["ok"] is False and "get_group_msg_history failed" in failed["error"]
+        assert _TOKEN_QQ not in json.dumps(failed)
 
 
 def test_the_tool_is_registered_and_reachable_through_the_delegation_toolset():

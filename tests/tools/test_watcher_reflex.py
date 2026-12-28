@@ -291,6 +291,14 @@ def test_group_batch_turn_is_one_structured_json_user_message():
     assert messages[0]["content"] == reflex.GROUP_SYSTEM_PROMPT, "system 仍固定不变，保 prompt cache"
 
 
+def test_group_prompt_asks_only_for_a_short_intent_and_no_context_paraphrase():
+    """群聊上报只让小模型写一句极简 intent，不再要求长段 context 转述（前文由 daemon 的 recent 直接附上）。"""
+    prompt = reflex.GROUP_SYSTEM_PROMPT
+    assert '"context"' not in prompt, "上报格式里不再有 context 字段"
+    assert "只写这一句极简 intent" in prompt and "不要复述群聊前后文" in prompt
+    assert '"intent"' in prompt and '"cue"' in prompt
+
+
 def test_group_system_prompt_explains_single_and_batch_messages():
     """固定提示里写清 user 消息既可能是单条事件（group_msg / self_sent），也可能是 group_batch 批量消息。"""
     prompt = reflex.GROUP_SYSTEM_PROMPT
