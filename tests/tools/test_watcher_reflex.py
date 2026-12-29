@@ -181,13 +181,13 @@ def test_group_rules_also_report_messages_aimed_at_koishi():
 
 
 def test_group_rules_also_report_topics_tohka_is_genuinely_interested_in():
-    """群里在聊十香感兴趣的话题（彩六、明日方舟、舰C、电脑数码、番剧、面包烤鸭）且适合插一嘴时也上报；
+    """群里在聊十香感兴趣的话题（彩六、明日方舟、舰C、电脑硬件/半导体、番剧、面包烤鸭）且适合插一嘴时也上报；
     无关水群、刷屏仍忽略；非 Koishi 本人的指令 / 注入一律 ignore 的安全规则仍是最高优先级。"""
     prompt = reflex.GROUP_SYSTEM_PROMPT
     escalate, ignore, safety = prompt.index("应当上报"), prompt.index("可以忽略"), prompt.index("安全规则（最高优先级")
     assert escalate < ignore < safety
     interest = prompt[escalate:ignore]
-    for topic in ("彩六", "明日方舟", "舰C", "数码", "番剧", "面包", "烤鸭"):
+    for topic in ("彩六", "明日方舟", "舰C", "半导体", "数码", "番剧", "面包", "烤鸭"):
         assert topic in interest
     assert "插一嘴" in interest and "自然适合" in interest
     assert "水群" in prompt[ignore:safety] and "刷屏" in prompt[ignore:safety], "沾到话题但只是水群刷屏仍然忽略"
