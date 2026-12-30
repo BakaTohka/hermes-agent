@@ -204,16 +204,93 @@ def test_empty_list_idle_fallback_and_env_override(tmp_path, monkeypatch):
     assert hb.process_due(tmp_path, now=now, emit=emitted.append) == []
 
     old = now - hb.IDLE_FALLBACK_S - 1
-    # A pending future item suppresses the empty-list fallback.
+    # Pending items no longer suppress idle-fallback (a resident daily entry keeps the list non-empty).
     spool.write_json(hb.schedule_path(tmp_path), {
         "version": 1, "pending": [{"id": "hb-future", "at": hb.format_at(now + 600),
                                    "at_ts": now + 600, "note": "later", "repeat": "none"}],
         "last_wake_at": old})
-    assert hb.process_due(tmp_path, now=now, emit=emitted.append) == []
+    assert [r["id"] for r in hb.process_due(tmp_path, now=now, emit=emitted.append)] == [hb.IDLE_FALLBACK_ID]
 
     # Quiet hours suppress the fallback even when the list is empty.
     spool.write_json(hb.schedule_path(tmp_path), {"version": 1, "pending": [], "last_wake_at": old})
     assert hb.process_due(tmp_path, now=_shanghai(2, 30), emit=emitted.append) == []
+
+
+# ── chat-pause (mid-conversation nudge) ────────────────────────────────────────
+
+def test_chat_pause_fires_after_threshold_once_and_never_repeats(tmp_path, monkeypatch):
+    monkeypatch.setenv(hb.CHAT_PAUSE_MIN_ENV, "600")
+    monkeypatch.setenv(hb.CHAT_PAUSE_MAX_ENV, "1500")
+    now = _shanghai(15, 0)
+    replied_at = now - 3600
+    hb.record_user_activity(tmp_path, now=replied_at - 60, working=False)
+    hb.record_assistant_activity(tmp_path, now=replied_at, working=False)
+    threshold = hb.chat_pause_threshold(replied_at)
+    assert 600 <= threshold <= 1500, "threshold stays in the 10-25 minute window"
+
+    emitted = []
+    assert hb.process_due(tmp_path, now=replied_at + threshold - 1, emit=emitted.append) == []
+    fired = hb.process_due(tmp_path, now=replied_at + threshold + 1, emit=emitted.append)
+    assert [r["id"] for r in fired] == [hb.CHAT_PAUSE_ID]
+    assert fired[0]["note"] == hb.CHAT_PAUSE_NOTE
+    assert hb.load_schedule(tmp_path)["last_chat_pause_for"] == replied_at
+    assert hb.process_due(tmp_path, now=replied_at + threshold + 300, emit=emitted.append) == [], \
+        "the same assistant reply only nudges once"
+
+
+def test_chat_pause_skips_working_quiet_and_unanswered_user(tmp_path, monkeypatch):
+    monkeypatch.setenv(hb.CHAT_PAUSE_MIN_ENV, "600")
+    monkeypatch.setenv(hb.CHAT_PAUSE_MAX_ENV, "600")
+    now = _shanghai(15, 0)
+    replied_at = now - 3600
+    hb.record_user_activity(tmp_path, now=replied_at - 60, working=False)
+    hb.record_assistant_activity(tmp_path, now=replied_at, working=True)
+    emitted = []
+    assert hb.process_due(tmp_path, now=replied_at + 600, emit=emitted.append) == [], \
+        "working state suppresses chat-pause"
+
+    # Quiet hours: assistant replied at 02:00, threshold 10 min, now 02:30 -> no wake.
+    hb.record_user_activity(tmp_path, now=_shanghai(2, 0) - 60, working=False)
+    hb.record_assistant_activity(tmp_path, now=_shanghai(2, 0), working=False)
+    assert hb.process_due(tmp_path, now=_shanghai(2, 30), emit=emitted.append) == []
+
+    # A newer real user message (assistant has not answered yet) suppresses chat-pause.
+    hb.record_user_activity(tmp_path, now=_shanghai(15, 0) - 30, working=False)
+    hb.record_assistant_activity(tmp_path, now=_shanghai(15, 0) - 120, working=False)
+    assert hb.process_due(tmp_path, now=_shanghai(15, 0) + 3600, emit=emitted.append) == []
+
+
+def test_chat_pause_threshold_is_deterministic_and_env_bounded(monkeypatch):
+    monkeypatch.delenv(hb.CHAT_PAUSE_MIN_ENV, raising=False)
+    monkeypatch.delenv(hb.CHAT_PAUSE_MAX_ENV, raising=False)
+    first = hb.chat_pause_threshold(1767000000.0)
+    assert first == hb.chat_pause_threshold(1767000000.0)
+    assert 600 <= first <= 1500
+
+
+def test_idle_fallback_with_pending_items_respects_working_and_recent_chat(tmp_path):
+    now = _shanghai(15, 0)
+    old = now - hb.IDLE_FALLBACK_S - 1
+    pending = [{"id": "hb-future", "at": hb.format_at(now + 600), "at_ts": now + 600,
+                "note": "daily journal", "repeat": "none"}]
+    spool.write_json(hb.schedule_path(tmp_path), {
+        "version": 1, "pending": pending, "last_wake_at": old})
+    emitted = []
+    assert [r["id"] for r in hb.process_due(tmp_path, now=now, emit=emitted.append)] == [hb.IDLE_FALLBACK_ID]
+
+    # Working state suppresses idle-fallback even when the baseline is stale.
+    spool.write_json(hb.schedule_path(tmp_path), {
+        "version": 1, "pending": pending, "last_wake_at": old})
+    hb.record_user_activity(tmp_path, now=old - 60, working=True)
+    hb.record_assistant_activity(tmp_path, now=old - 30, working=True)
+    assert hb.process_due(tmp_path, now=now, emit=emitted.append) == []
+
+    # A recent real exchange (within 10 min) suppresses idle-fallback even with pending items.
+    spool.write_json(hb.schedule_path(tmp_path), {
+        "version": 1, "pending": pending, "last_wake_at": old})
+    hb.record_user_activity(tmp_path, now=now - 360, working=False)
+    hb.record_assistant_activity(tmp_path, now=now - 300, working=False)
+    assert hb.process_due(tmp_path, now=now, emit=emitted.append) == []
 
 
 # ── watcher spool delivery + rendering ─────────────────────────────────────────

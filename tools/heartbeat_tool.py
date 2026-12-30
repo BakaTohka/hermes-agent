@@ -5,7 +5,9 @@ process (``tools/watchers/heartbeat.py``). The model manages a pending list (add
 list) and may start / stop / inspect the daemon; the daemon itself polls the schedule every 10 s
 without calling a model, fires due items through the existing watcher spool so the main session is
 woken with one ``[HEARTBEAT] {"id": ..., "at": ..., "note": ...}`` line, honours the 01:00-06:00
-quiet window, rolls repeating items, and sends an empty-list idle fallback after 3 h without any wake.
+quiet window, rolls repeating items, sends a one-shot mid-conversation ``chat-pause`` nudge 10-25 min
+after the assistant's last real reply, and an ``idle-fallback`` wake after 2 h without recent chat or
+wake activity.
 
 【中文说明】
 职责：``heartbeat`` 模型工具——增删改查待办、显式启停/查看常驻调度进程。
@@ -45,9 +47,11 @@ HEARTBEAT_SCHEMA: dict[str, Any] = {
         "when an item is due. add/update/remove/list manage the schedule; start/stop/status control the "
         "daemon (add starts it automatically on this session's route). Times are ISO-8601 or relative "
         "like '+30m' / '+2h' in Asia/Shanghai. repeat is none, hourly or daily. Local 01:00-06:00 is "
-        "quiet: due items wait until 06:00 unless ignore_quiet is true. When the list is empty and no "
-        "wake has happened for 3 h, the daemon sends one lightweight idle-fallback wake so you can "
-        "decide whether to message, plan, or stay [SILENT]."
+        "quiet: due items wait until 06:00 unless ignore_quiet is true. A one-shot chat-pause wake "
+        "may arrive 10-25 min after your last real reply when the user has gone quiet mid-conversation "
+        "(never while working or during quiet hours). After 2 h without recent chat or wake activity, "
+        "the daemon sends one lightweight idle-fallback wake so you can decide whether to message, "
+        "plan, or stay [SILENT]."
     ),
     "parameters": {
         "type": "object",

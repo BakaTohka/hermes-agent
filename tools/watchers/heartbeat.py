@@ -8,8 +8,9 @@ This module owns everything behind the ``heartbeat`` tool that needs no model ca
 * the quiet window 01:00-06:00 (local), where due items wait until 06:00 unless ``ignore_quiet``;
 * due-item firing through the existing watcher spool (``<hermes home>/watchers/heartbeat/events.jsonl``),
   which the gateway already drains and injects into the main session as a wake line;
-* one-shot removal, ``hourly`` / ``daily`` rolling, and the empty-list idle fallback every
-  ``HEARTBEAT_IDLE_FALLBACK_S`` seconds (default 3 h);
+* one-shot removal, ``hourly`` / ``daily`` rolling, a mid-conversation ``chat-pause`` nudge
+  (10-25 min after the assistant's last real reply, once per reply) and an ``idle-fallback``
+  wake every ``HEARTBEAT_IDLE_FALLBACK_S`` seconds (default 2 h) regardless of pending items;
 * the resident loop itself (``HeartbeatDaemon``), which only polls the schedule file and never
   calls a model or spends a token.
 
@@ -25,8 +26,16 @@ This module owns everything behind the ``heartbeat`` tool that needs no model ca
   带 id/at/note 的事件，gateway 现有 drain 链路会把它渲染成 ``[HEARTBEAT] {...}`` 唤醒主会话。
 - 一次性事项触发后移出 pending；``hourly`` / ``daily`` 自动滚动到严格晚于当前时间的下一次，
   不补发过去漏掉的多次。
-- pending 为空、不在静默段、且距上次任意唤醒（到点或兜底）达到阈值（默认 10800 秒，可用
-  ``HEARTBEAT_IDLE_FALLBACK_S`` 覆盖）时，发一次 ``idle-fallback`` 轻量唤醒。
+- gateway 在每个真实回合开始/结束时写 ``<HERMES_HOME>/heartbeat/activity.json``（原子写）：
+  ``last_user_at`` / ``last_assistant_at`` / ``working``；内部通知轮次（心跳、watcher、异步委派
+  完成）不计入真实聊天时间。
+- 新增 ``chat-pause``：非静默段、不在工作状态、``last_assistant_at >= last_user_at`` 且距
+  ``last_assistant_at`` 达到按该时间戳确定性生成的 600–1500 秒阈值（可用
+  ``HEARTBEAT_CHAT_PAUSE_MIN_S`` / ``HEARTBEAT_CHAT_PAUSE_MAX_S`` 覆盖）时触发一次；
+  ``schedule.json`` 的 ``last_chat_pause_for`` 保证同一回复只轻拍一次。
+- ``idle-fallback`` 不再要求 pending 为空：非静默段、不在工作状态、且距
+  ``max(last_user_at, last_assistant_at, last_wake_at)`` 达到阈值（默认 7200 秒，可用
+  ``HEARTBEAT_IDLE_FALLBACK_S`` 覆盖）时发一次轻量唤醒。
 - daemon 每 10 秒（``HEARTBEAT_TICK_S`` 可覆盖）检查一次，只写状态文件与事件文件，不调用模型。
 """
 
@@ -34,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -60,6 +70,8 @@ HEARTBEAT_KIND = "heartbeat"
 SCHEDULE_DIR = "heartbeat"
 SCHEDULE_FILE = "schedule.json"
 SCHEDULE_LOCK = "schedule.lock"
+ACTIVITY_FILE = "activity.json"
+ACTIVITY_LOCK = "activity.lock"
 
 # 静默段：本地 [01:00, 06:00) 不唤醒。
 QUIET_START_HOUR = 1
@@ -69,12 +81,24 @@ QUIET_END_HOUR = 6
 TICK_S = 10.0
 TICK_ENV = "HEARTBEAT_TICK_S"
 
-# 空列表兜底默认 3 小时；可用环境变量覆盖。
-IDLE_FALLBACK_S = 10800.0
+# 空闲兜底默认 2 小时；可用环境变量覆盖。不再要求 pending 为空（常驻 daily 条目会让列表永不为空）。
+IDLE_FALLBACK_S = 7200.0
 IDLE_FALLBACK_ENV = "HEARTBEAT_IDLE_FALLBACK_S"
 IDLE_FALLBACK_ID = "idle-fallback"
 IDLE_FALLBACK_NOTE = (
-    "列表当前为空，距离上次唤醒已过一段时间，由你自主决定是否发消息、安排新计划或保持 [SILENT]"
+    "距离上次对话或唤醒已过一段时间，由你自主决定是否发消息、安排新计划或保持 [SILENT]"
+)
+
+# 聊到一半停顿轻拍：助手回复后 10–25 分钟（600–1500 秒）无新用户消息时触发一次。
+# 阈值按 last_assistant_at 确定性生成，daemon 每轮 tick 结果一致；可用环境变量覆盖上下限。
+CHAT_PAUSE_ID = "chat-pause"
+CHAT_PAUSE_MIN_S = 600.0
+CHAT_PAUSE_MAX_S = 1500.0
+CHAT_PAUSE_MIN_ENV = "HEARTBEAT_CHAT_PAUSE_MIN_S"
+CHAT_PAUSE_MAX_ENV = "HEARTBEAT_CHAT_PAUSE_MAX_S"
+CHAT_PAUSE_NOTE = (
+    "对方已经十多分钟没回消息了，看一眼上下文：如果话题正聊到一半可以自然问一句在干嘛/还在不在；"
+    "如果是道别、上课或工作状态就保持 [SILENT]"
 )
 
 # 重复类型及对应秒数；none 表示一次性。
@@ -99,9 +123,9 @@ def tick_s() -> float:
 
 
 def idle_fallback_s() -> float:
-    """空列表兜底阈值秒数（``HEARTBEAT_IDLE_FALLBACK_S``，默认 10800；非法或非正数回退默认）。
+    """空闲兜底阈值秒数（``HEARTBEAT_IDLE_FALLBACK_S``，默认 7200；非法或非正数回退默认）。
 
-    中文：允许测试或用户把兜底间隔调短/调长；配错时用 3 小时，不会变成 0 导致刷屏。
+    中文：允许测试或用户把兜底间隔调短/调长；配错时用 2 小时，不会变成 0 导致刷屏。
     """
     raw = os.environ.get(IDLE_FALLBACK_ENV, "").strip()
     try:
@@ -109,6 +133,42 @@ def idle_fallback_s() -> float:
     except ValueError:
         return IDLE_FALLBACK_S
     return value if value > 0 else IDLE_FALLBACK_S
+
+
+def _positive_env(name: str, default: float) -> float:
+    """读取正数秒数环境变量；缺失、非法或 <=0 时回退 *default*。"""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def chat_pause_min_s() -> float:
+    """chat-pause 阈值下限秒数（``HEARTBEAT_CHAT_PAUSE_MIN_S``，默认 600）。"""
+    return _positive_env(CHAT_PAUSE_MIN_ENV, CHAT_PAUSE_MIN_S)
+
+
+def chat_pause_max_s() -> float:
+    """chat-pause 阈值上限秒数（``HEARTBEAT_CHAT_PAUSE_MAX_S``，默认 1500）。"""
+    return _positive_env(CHAT_PAUSE_MAX_ENV, CHAT_PAUSE_MAX_S)
+
+
+def chat_pause_threshold(last_assistant_at: float) -> float:
+    """Deterministic 600-1500 s threshold for one assistant reply timestamp.
+
+    中文：按 ``last_assistant_at`` 做确定性哈希，映射到 ``[min, max]`` 秒，保证同一回复在
+    daemon 的每轮 tick 得到同一个阈值（不会每轮重抽导致提前触发）。上下限由环境变量覆盖；
+    若上限小于下限则按下限处理。
+    """
+    low = chat_pause_min_s()
+    high = chat_pause_max_s()
+    if high <= low:
+        return low
+    digest = hashlib.sha256(f"{float(last_assistant_at):.6f}".encode("utf-8")).digest()
+    fraction = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return low + fraction * (high - low)
 
 
 # ── 时间解析 / 格式化 ─────────────────────────────────────────────────────────
@@ -196,19 +256,22 @@ def schedule_path(home: Any) -> Path:
     return Path(home) / SCHEDULE_DIR / SCHEDULE_FILE
 
 
+def activity_path(home: Any) -> Path:
+    """``<hermes home>/heartbeat/activity.json``（主会话活跃状态，gateway 写、daemon 读）。"""
+    return Path(home) / SCHEDULE_DIR / ACTIVITY_FILE
+
+
 def watcher_dir(home: Any) -> Path:
     """Spool directory shared with the gateway's watcher drain: ``<home>/watchers/heartbeat``."""
     return spool.state_dir(home, HEARTBEAT_KIND)
 
 
 @contextmanager
-def schedule_lock(home: Any) -> Iterator[None]:
-    """Exclusive advisory lock around one schedule read-modify-write.
+def _advisory_lock(lock_path: Path) -> Iterator[None]:
+    """Exclusive advisory flock around one file read-modify-write.
 
-    中文：用 ``<home>/heartbeat/schedule.lock`` 上的 flock 串行化工具与 daemon 的读-改-写；
-    非 POSIX 平台没有 fcntl 时退化为不加锁（单进程场景仍然安全）。
+    中文：在 *lock_path* 上加 flock 串行化多个写者；非 POSIX 平台没有 fcntl 时退化为不加锁。
     """
-    lock_path = Path(home) / SCHEDULE_DIR / SCHEDULE_LOCK
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         import fcntl
@@ -221,6 +284,26 @@ def schedule_lock(home: Any) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def schedule_lock(home: Any) -> Iterator[None]:
+    """Exclusive advisory lock around one schedule read-modify-write.
+
+    中文：用 ``<home>/heartbeat/schedule.lock`` 上的 flock 串行化工具与 daemon 的读-改-写。
+    """
+    with _advisory_lock(Path(home) / SCHEDULE_DIR / SCHEDULE_LOCK):
+        yield
+
+
+@contextmanager
+def activity_lock(home: Any) -> Iterator[None]:
+    """Exclusive advisory lock around one activity read-modify-write.
+
+    中文：用 ``<home>/heartbeat/activity.lock`` 串行化 gateway 多个并发回合对 activity.json 的更新。
+    """
+    with _advisory_lock(Path(home) / SCHEDULE_DIR / ACTIVITY_LOCK):
+        yield
 
 
 def _normalize_item(raw: Any) -> dict[str, Any] | None:
@@ -277,7 +360,16 @@ def load_schedule(home: Any) -> dict[str, Any]:
         last_wake_at = float(raw.get("last_wake_at") or 0.0)
     except (TypeError, ValueError):
         last_wake_at = 0.0
-    return {"version": 1, "pending": pending, "last_wake_at": last_wake_at}
+    try:
+        last_chat_pause_for = float(raw.get("last_chat_pause_for") or 0.0)
+    except (TypeError, ValueError):
+        last_chat_pause_for = 0.0
+    return {
+        "version": 1,
+        "pending": pending,
+        "last_wake_at": last_wake_at,
+        "last_chat_pause_for": last_chat_pause_for,
+    }
 
 
 def save_schedule(home: Any, schedule: dict[str, Any]) -> None:
@@ -289,8 +381,97 @@ def save_schedule(home: Any, schedule: dict[str, Any]) -> None:
         "version": int(schedule.get("version") or 1),
         "pending": sorted(schedule.get("pending") or [], key=lambda item: float(item.get("at_ts") or 0.0)),
         "last_wake_at": float(schedule.get("last_wake_at") or 0.0),
+        "last_chat_pause_for": float(schedule.get("last_chat_pause_for") or 0.0),
     }
     spool.write_json(schedule_path(home), payload)
+
+
+# ── 主会话活跃状态（gateway 写入，daemon 读取） ────────────────────────────────
+
+def load_activity(home: Any) -> dict[str, Any]:
+    """Read ``activity.json``; missing/corrupt files yield zeroed, non-working state.
+
+    中文：读取主会话活跃状态。文件不存在或损坏时返回全 0 / working=False，保证 daemon 不崩溃，
+    也不会因为缺文件误触发 chat-pause。
+    """
+    raw = spool.read_json(activity_path(home))
+
+    def _ts(key: str) -> float:
+        try:
+            return float(raw.get(key) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "version": 1,
+        "last_user_at": _ts("last_user_at"),
+        "last_assistant_at": _ts("last_assistant_at"),
+        "working": bool(raw.get("working")),
+        "updated_at": _ts("updated_at"),
+    }
+
+
+def save_activity(home: Any, activity: dict[str, Any]) -> None:
+    """Atomically write ``activity.json``; caller holds ``activity_lock``.
+
+    中文：原子落盘主会话活跃状态；调用方负责持有 ``activity_lock``。
+    """
+    payload = {
+        "version": 1,
+        "last_user_at": float(activity.get("last_user_at") or 0.0),
+        "last_assistant_at": float(activity.get("last_assistant_at") or 0.0),
+        "working": bool(activity.get("working")),
+        "updated_at": float(activity.get("updated_at") or 0.0),
+    }
+    spool.write_json(activity_path(home), payload)
+
+
+def record_user_activity(home: Any, *, now: float | None = None,
+                         working: bool | None = None) -> dict[str, Any]:
+    """Record a real user message timestamp (optionally updating ``working``).
+
+    中文：真实用户消息到达时调用，刷新 ``last_user_at``；传入 ``working`` 时一并更新工作状态。
+    """
+    moment = time.time() if now is None else float(now)
+    with activity_lock(home):
+        activity = load_activity(home)
+        activity["last_user_at"] = moment
+        if working is not None:
+            activity["working"] = bool(working)
+        activity["updated_at"] = moment
+        save_activity(home, activity)
+    return activity
+
+
+def record_assistant_activity(home: Any, *, now: float | None = None,
+                              working: bool | None = None) -> dict[str, Any]:
+    """Record an assistant reply completion timestamp (optionally updating ``working``).
+
+    中文：助手真实回复完成时调用，刷新 ``last_assistant_at``；传入 ``working`` 时一并更新工作状态。
+    """
+    moment = time.time() if now is None else float(now)
+    with activity_lock(home):
+        activity = load_activity(home)
+        activity["last_assistant_at"] = moment
+        if working is not None:
+            activity["working"] = bool(working)
+        activity["updated_at"] = moment
+        save_activity(home, activity)
+    return activity
+
+
+def set_working(home: Any, working: bool, *, now: float | None = None) -> dict[str, Any]:
+    """Update only the ``working`` flag (turn start/end, background delegation state).
+
+    中文：只更新工作状态（回合开始/结束、后台委派是否仍在运行），不动聊天时间戳。
+    """
+    moment = time.time() if now is None else float(now)
+    with activity_lock(home):
+        activity = load_activity(home)
+        activity["working"] = bool(working)
+        activity["updated_at"] = moment
+        save_activity(home, activity)
+    return activity
 
 
 def _new_id(pending: list[dict[str, Any]]) -> str:
@@ -405,7 +586,7 @@ def list_items(home: Any) -> list[dict[str, Any]]:
     return sorted(load_schedule(home)["pending"], key=lambda item: item["at_ts"])
 
 
-# ── 到点触发 / 重复滚动 / 空列表兜底 ──────────────────────────────────────────
+# ── 到点触发 / 重复滚动 / chat-pause / 空闲兜底 ───────────────────────────────
 
 def _default_emit(home: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Append one heartbeat event to the watcher spool (the gateway drains it as a wake).
@@ -424,7 +605,7 @@ def _default_emit(home: Any) -> Callable[[dict[str, Any]], dict[str, Any]]:
 
 def process_due(home: Any, *, now: float | None = None,
                 emit: Callable[[dict[str, Any]], Any] | None = None) -> list[dict[str, Any]]:
-    """One scheduler pass: fire due items (respecting quiet hours) and maybe the idle fallback.
+    """One scheduler pass: fire due items, chat-pause, and the idle fallback.
 
     Returns the records that were emitted. The whole read-modify-write runs under
     ``schedule_lock``; an emit failure leaves that item pending so the next tick retries it.
@@ -434,8 +615,12 @@ def process_due(home: Any, *, now: float | None = None,
       06:00 后第一次检查再触发；
     - 成功发出事件后：一次性事项删除，重复事项滚动到严格晚于 ``now`` 的下一次；
     - 每次成功唤醒都把 ``last_wake_at`` 更新为 ``now``；
-    - pending 为空、不在静默段、距 ``last_wake_at`` 已达阈值时发一次 ``idle-fallback``；
-      从未唤醒过（``last_wake_at == 0``）视为早已超过阈值，触发后把 ``last_wake_at`` 记为本次时间。
+    - ``chat-pause``：非静默段、不在工作状态、``last_assistant_at >= last_user_at``、距
+      ``last_assistant_at`` 达到确定性阈值（600–1500 秒，env 可覆盖）且该时间戳未轻拍过时触发；
+      触发后记录 ``last_chat_pause_for``，同一回复绝不重复；
+    - ``idle-fallback``：不再要求 pending 为空；非静默段、不在工作状态、距
+      ``max(last_user_at, last_assistant_at, last_wake_at)`` 达到阈值（默认 7200 秒）时触发一次；
+      从未有任何记录（全 0）视为早已超过阈值，触发后把 ``last_wake_at`` 记为本次时间。
     发射失败（例如磁盘暂时不可写）只跳过该事项并保留，下一轮重试。
     """
     moment = time.time() if now is None else float(now)
@@ -444,7 +629,12 @@ def process_due(home: Any, *, now: float | None = None,
     quiet = in_quiet_hours(moment)
     with schedule_lock(home):
         schedule = load_schedule(home)
+        activity = load_activity(home)
+        working = bool(activity.get("working"))
+        last_user_at = float(activity.get("last_user_at") or 0.0)
+        last_assistant_at = float(activity.get("last_assistant_at") or 0.0)
         last_wake_at = float(schedule.get("last_wake_at") or 0.0)
+        last_chat_pause_for = float(schedule.get("last_chat_pause_for") or 0.0)
         kept: list[dict[str, Any]] = []
         for item in schedule["pending"]:
             due = float(item["at_ts"]) <= moment
@@ -468,19 +658,36 @@ def process_due(home: Any, *, now: float | None = None,
                 item["at"] = format_at(following)
                 kept.append(item)
         schedule["pending"] = kept
-        if not kept:
-            # pending 为空且不在静默段：距上次任意唤醒达到阈值就发一次轻量兜底。
-            # 从未唤醒（last_wake_at 缺失或 0）视为早已超过阈值，启动后先给一次自主安排的机会。
-            if not quiet and moment - last_wake_at >= idle_fallback_s():
-                record = {"id": IDLE_FALLBACK_ID, "note": IDLE_FALLBACK_NOTE}
-                try:
-                    emitter(record)
-                except Exception:
-                    pass
-                else:
-                    fired.append(record)
-                    last_wake_at = moment
+
+        # chat-pause：聊到一半停顿轻拍。工作状态（回合运行中/后台委派未完成）不打扰；
+        # 只有助手刚回完且用户还没接话（last_assistant_at >= last_user_at）才考虑。
+        if (not quiet and not working and last_assistant_at > 0
+                and last_assistant_at >= last_user_at
+                and last_chat_pause_for != last_assistant_at
+                and moment - last_assistant_at >= chat_pause_threshold(last_assistant_at)):
+            record = {"id": CHAT_PAUSE_ID, "note": CHAT_PAUSE_NOTE}
+            try:
+                emitter(record)
+            except Exception:
+                pass  # 发射失败：不记 last_chat_pause_for，下一轮重试
+            else:
+                fired.append(record)
+                last_wake_at = moment
+                last_chat_pause_for = last_assistant_at
+
+        # idle-fallback：不再要求 pending 为空；以最近真实对话或任意唤醒中最新者为基线。
+        baseline = max(last_user_at, last_assistant_at, last_wake_at)
+        if not quiet and not working and moment - baseline >= idle_fallback_s():
+            record = {"id": IDLE_FALLBACK_ID, "note": IDLE_FALLBACK_NOTE}
+            try:
+                emitter(record)
+            except Exception:
+                pass
+            else:
+                fired.append(record)
+                last_wake_at = moment
         schedule["last_wake_at"] = last_wake_at
+        schedule["last_chat_pause_for"] = last_chat_pause_for
         save_schedule(home, schedule)
     return fired
 
@@ -537,7 +744,7 @@ class HeartbeatDaemon:
         self._tick = float(tick) if tick is not None else tick_s()
         self._clock = clock
         self._stop = threading.Event()
-        self.counters = {"fired": 0, "idle_fallback": 0, "errors": 0}
+        self.counters = {"fired": 0, "idle_fallback": 0, "chat_pause": 0, "errors": 0}
         self.last_error: str | None = None
         self.last_wake_at = 0.0
         self.pending_count = 0
@@ -553,12 +760,14 @@ class HeartbeatDaemon:
     def run_once(self) -> list[dict[str, Any]]:
         """Run one scheduler pass and refresh cached counters from the schedule file.
 
-        中文：执行一轮调度，统计本次触发数（区分普通到点与 idle-fallback）并刷新缓存字段。
+        中文：执行一轮调度，统计本次触发数（区分普通到点、idle-fallback 与 chat-pause）并刷新缓存字段。
         """
         fired = process_due(self.home, now=self._clock())
         for record in fired:
             if record.get("id") == IDLE_FALLBACK_ID:
                 self.counters["idle_fallback"] += 1
+            elif record.get("id") == CHAT_PAUSE_ID:
+                self.counters["chat_pause"] += 1
             else:
                 self.counters["fired"] += 1
         schedule = load_schedule(self.home)

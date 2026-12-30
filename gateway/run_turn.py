@@ -151,6 +151,71 @@ from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
+    # 内部通知轮次前缀：即使没有 internal 标记，也不能算成真实用户聊天（避免把内部唤醒
+    # 计入 heartbeat 的 last_user_at / last_assistant_at，误触发 chat-pause）。
+    _HEARTBEAT_INTERNAL_PREFIXES = ("[HEARTBEAT]", "[WATCHER]", "[ASYNC DELEGATION BATCH COMPLETE]")
+
+    def _heartbeat_activity_home(self, source) -> Path:
+        """heartbeat ``activity.json`` 所在 hermes home（多 profile 时复用回合的 profile 路由）。"""
+        home = self._profile_scope_key_for_source(source)
+        if home is not None:
+            return Path(home)
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+
+    @classmethod
+    def _heartbeat_internal_turn(cls, event) -> bool:
+        """判断本轮是否为内部通知（心跳/watcher/异步委派完成），内部轮次不更新聊天时间戳。"""
+        if getattr(event, "internal", False) or getattr(event, "_heartbeat_session_id", None):
+            return True
+        text = str(getattr(event, "text", "") or "").lstrip()
+        return text.startswith(cls._HEARTBEAT_INTERNAL_PREFIXES)
+
+    @staticmethod
+    def _heartbeat_background_work(session_key, session_id) -> bool:
+        """当前主会话是否仍有运行中的异步 subagent/delegation（有则视为工作状态）。"""
+        try:
+            from agent.subagents.background import has_live_for_session
+            return bool(has_live_for_session(
+                session_key=session_key or "", parent_session_id=session_id or "",
+            ))
+        except Exception:
+            return False
+
+    def _heartbeat_turn_started(self, home: Path, internal: bool) -> None:
+        """回合开始：标记 working；只有真实用户消息才刷新 last_user_at。
+
+        中文：best-effort 写 activity.json，任何失败只记 debug，绝不影响正常对话回合。
+        """
+        try:
+            from tools.watchers import heartbeat as hb
+            now = time.time()
+            if internal:
+                hb.set_working(home, True, now=now)
+            else:
+                hb.record_user_activity(home, now=now, working=True)
+        except Exception as exc:
+            logger.debug("heartbeat activity start failed: %s", exc)
+
+    def _heartbeat_turn_finished(self, home: Path, internal: bool, *, session_key, session_id,
+                                 replied: bool) -> None:
+        """回合结束：真实回合且确有回复才刷新 last_assistant_at；working 跟随后台委派状态。
+
+        中文：内部通知轮次只更新 working；真实回合若选择 [SILENT] 或没有回复则不刷新
+        last_assistant_at，避免把静默/失败当成一次助手回复而触发 chat-pause。
+        """
+        try:
+            from tools.watchers import heartbeat as hb
+            now = time.time()
+            working = self._heartbeat_background_work(session_key, session_id)
+            if internal:
+                hb.set_working(home, working, now=now)
+            elif replied:
+                hb.record_assistant_activity(home, now=now, working=working)
+            else:
+                hb.set_working(home, working, now=now)
+        except Exception as exc:
+            logger.debug("heartbeat activity finish failed: %s", exc)
 
     def _event_thread_metadata(self, event, source):
         """Thread metadata for a send that replies to ``event`` on ``source``."""
@@ -184,6 +249,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             self._clear_session_env(_session_env_tokens)
             return None
         history, message_text = prepared.history, prepared.message_text
+        # heartbeat 活跃状态：记录真实用户消息/助手回复与工作状态，内部通知轮次不计入聊天时间。
+        _heartbeat_home = self._heartbeat_activity_home(source)
+        _heartbeat_internal = self._heartbeat_internal_turn(event)
+        _heartbeat_started = False
+        _heartbeat_finished = False
 
         try:
             # Capture the launch session id so post-run compression publication is identity-guarded
@@ -193,6 +263,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.
             event._heartbeat_execution_started = True
+            self._heartbeat_turn_started(_heartbeat_home, _heartbeat_internal)
+            _heartbeat_started = True
             _turn_channel_prompt, _turn_source = channel
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
@@ -230,6 +302,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
             if not self._is_session_run_current(_quick_key, run_generation):
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
+                self._heartbeat_turn_finished(
+                    _heartbeat_home, _heartbeat_internal, session_key=session_key,
+                    session_id=_run_start_session_id, replied=False,
+                )
+                _heartbeat_finished = True
                 return None
 
             response, _intentional_silence, agent_messages = await self._hmwa_shape_agent_response(
@@ -265,14 +342,34 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
-            return await self._deliver_turn_response_then_limit_offer(
+            delivered = await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
+            self._heartbeat_turn_finished(
+                _heartbeat_home, _heartbeat_internal, session_key=session_key,
+                session_id=_run_start_session_id,
+                replied=bool(response) and not _intentional_silence,
+            )
+            _heartbeat_finished = True
+            return delivered
 
         except Exception as e:
-            return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
+            _error_reply = await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
+            if _heartbeat_started:
+                self._heartbeat_turn_finished(
+                    _heartbeat_home, _heartbeat_internal, session_key=session_key,
+                    session_id=getattr(session_entry, "session_id", None), replied=False,
+                )
+                _heartbeat_finished = True
+            return _error_reply
         finally:
+            # 取消/中断（CancelledError 等 BaseException）也要清掉 working，避免 daemon 永久不轻拍。
+            if _heartbeat_started and not _heartbeat_finished:
+                self._heartbeat_turn_finished(
+                    _heartbeat_home, _heartbeat_internal, session_key=session_key,
+                    session_id=getattr(session_entry, "session_id", None), replied=False,
+                )
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
 
