@@ -958,14 +958,27 @@ class _ChildRun:
         resumed = getattr(self.child, "_delegate_continue_workspace", None)
         resumed = resumed if isinstance(resumed, dict) else None
         with _quiet("Child cwd seed failed: %s"):
-            from tools.terminal_tool import record_session_cwd, register_container_alias, tool_session_cwd
+            from tools.terminal_tool import (
+                record_session_cwd, register_container_alias, register_task_env_overrides,
+                tool_session_cwd)
             parent_cwd = tool_session_cwd(self.parent_task_id)  # where the parent's own terminal is
+            docker_track = getattr(self.child, "_delegate_sandbox", None) == "docker"
             with child_profile_scope(self.child):
-                record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
-            register_container_alias(self.child_task_id, self.parent_task_id)
+                if docker_track:
+                    # subagent-sandbox-docker: docker 轨道统一把 terminal / 文件工具 / execute_code
+                    # 指向常驻容器 hermes-sandbox 的 /workspace（override 在子代理 profile 作用域内注册）。
+                    register_task_env_overrides(self.child_task_id, {"env_type": "docker", "cwd": "/workspace"})
+                else:
+                    record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
+            if not docker_track:
+                # docker 轨道不注册容器别名：否则 shell 快照链会指向宿主机父快照。
+                register_container_alias(self.child_task_id, self.parent_task_id)
 
         if resumed is not None:
             self.worktree_info = resumed.get("worktree")
+        elif docker_track:
+            # docker 轨道容器只挂载 sandbox-workspace，宿主机 worktree 不可见，跳过 worktree 隔离。
+            self.worktree_info = None
         else:
             self.worktree_info = _create_isolated_worktree(self.parent_agent, self.parent_task_id, self.subagent_id)
         if self.worktree_info is not None and resumed is None:
@@ -1322,6 +1335,18 @@ class _ChildRun:
         with _quiet("Failed to dispose child execute_code kernels: %s"):
             from tools.code_kernel import shutdown_kernels_for_delegated_child
             shutdown_kernels_for_delegated_child(str(getattr(child, "session_id", "") or ""))
+
+        # subagent-sandbox-docker: docker 轨道子代理退出时清理 per-task override、cwd 记录与
+        # 环境缓存，避免 override / env cache 泄漏；在子代理 profile 作用域内执行以命中同一 key。
+        if getattr(child, "_delegate_sandbox", None) == "docker":
+            with _quiet("Failed to clean docker-track child environment: %s"):
+                from agent.subagents.routes import child_profile_scope
+                from terminal_backends.lifecycle import cleanup_vm
+                from tools.terminal_tool import _resolve_container_task_id, clear_task_env_overrides
+                with child_profile_scope(child):
+                    env_key = _resolve_container_task_id(self.child_task_id)
+                    clear_task_env_overrides(self.child_task_id)
+                    cleanup_vm(env_key)
 
         # The AIAgent turn boundary normally closes the child scope itself. This fallback covers failures before that
         # boundary starts, but must not pop a scope while a timed-out child worker is still unwinding.

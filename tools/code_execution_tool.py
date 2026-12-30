@@ -439,7 +439,7 @@ def _get_or_create_env(task_id: str):
         env = _cached()
         if env is not None:
             return env, env_type
-        overrides = _task_env_overrides.get(effective_task_id, {})
+        overrides = task_overrides
         container_config = None
         if _is_container_backend(env_type):
             # Shared shaper: execute_code's own key subset dropped docker_extra_args / docker_forward_env /
@@ -771,9 +771,12 @@ def execute_code(
         from tools.code_execution_lifecycle import lifecycle_guard_rejection
         if (_rejection := lifecycle_guard_rejection(code)) is not None:
             return tool_error(_rejection)
-    from tools.terminal_tool import _get_env_config, _docker_has_host_access
+    from tools.terminal_tool import _get_env_config, _docker_has_host_access, resolve_task_overrides
+    from terminal_backends.backends import task_env_type
     _env_config = _get_env_config()
-    env_type = _env_config["env_type"]
+    # 按当前 task override 取 env_type：sandbox="docker" 子代理的 execute_code 必须走
+    # _execute_remote 在 hermes-sandbox 容器内执行，不能因全局配置是 local 就跑宿主机 kernel。
+    env_type = task_env_type(_env_config, resolve_task_overrides(task_id))
     # Arbitrary Python never passes through terminal()/DANGEROUS_PATTERNS, so guard the whole
     # script before either dispatch path spawns it — in this (tool-executor) thread, which holds
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.

@@ -88,6 +88,16 @@ def _bound_env_type(task_id: str) -> str | None:
     return bound_env_type(resolve_task_overrides(task_id))
 
 
+def _task_override_env_type(task_id: str) -> str | None:
+    """Per-task ``env_type`` override（如 sandbox="docker" 子代理）的小写后端名，没有则 None。"""
+    try:
+        from tools.terminal_tool import resolve_task_overrides  # health: allow PLC0415 -- lazy like every tools.* import here
+        value = resolve_task_overrides(task_id).get("env_type")
+    except Exception:
+        return None
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
 def _terminal_env_type_for_task(task_id: str = "default") -> str:
     """Best-effort terminal backend type for path-resolution decisions. A cached env counts only
     when the task's calls may run in it (``_cached_env_on_backend``): one another terminal policy
@@ -117,9 +127,13 @@ def _terminal_env_type_for_task(task_id: str = "default") -> str:
                 return hint
             if isinstance(stamped, str) and stamped:
                 return stamped
+        # 回退时也看 per-task override：首个 read_file/write_file 尚无缓存 env，
+        # 必须按容器 /workspace 解析相对路径，而不是按宿主机配置。
+        if override := _task_override_env_type(task_id):
+            return override
         return str(_get_env_config().get("env_type") or os.getenv("TERMINAL_ENV") or "local").lower()
     except Exception:
-        return str(os.getenv("TERMINAL_ENV") or "local").lower()
+        return _task_override_env_type(task_id) or str(os.getenv("TERMINAL_ENV") or "local").lower()
 
 
 def _uses_container_paths(task_id: str = "default") -> bool:

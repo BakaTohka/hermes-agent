@@ -1782,6 +1782,22 @@ def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str]) -> s
     }, ensure_ascii=False)
 
 
+def _subagent_sandbox_wrap(env: Any, command: str, cwd: str, workdir: Optional[str], *,
+                           host_local: bool) -> str:
+    """给子代理模型侧命令套上 subagent_sandbox 包装；当前环境已是 SandboxDockerEnvironment 时跳过。
+
+    docker 轨道已经由原生 DockerEnvironment 在 hermes-sandbox 容器内执行，再调用
+    wrap_terminal_command 会变成 docker exec 套 docker exec。
+    """
+    if host_local:
+        return command
+    from agent.subagent_sandbox_docker import SandboxDockerEnvironment
+    if isinstance(env, SandboxDockerEnvironment):
+        return command
+    from agent.subagent_sandbox import wrap_terminal_command
+    return wrap_terminal_command(command, cwd or "", workdir=workdir)
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -1888,9 +1904,8 @@ def terminal_tool(
             # purpose: approvals judge the RAW command, the wrapper only drops privilege.
             # _host_local (Hermes' own control-plane commands) and every internal
             # env.execute() consumer (file tools' cat/patch reads) stay root-side.
-            if not _host_local:
-                from agent.subagent_sandbox import wrap_terminal_command
-                command = wrap_terminal_command(command, cwd or "", workdir=workdir)
+            # docker 轨道已由 SandboxDockerEnvironment 原生在 hermes-sandbox 内执行，跳过包装。
+            command = _subagent_sandbox_wrap(env, command, cwd or "", workdir, host_local=_host_local)
             # subagent-sandbox: end
 
 

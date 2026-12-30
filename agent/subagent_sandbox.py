@@ -231,6 +231,17 @@ def child_sandbox_scope(child: Any) -> Any:
     return sandbox_scope(getattr(child, "_delegate_sandbox", None))
 
 
+def docker_track_active() -> bool:
+    """当前 delegate_task 子代理是否绑定 docker 轨道（不检查容器此刻是否可用）。
+
+    供环境构建分流：只要轨道是 docker，就必须构建 SandboxDockerEnvironment；
+    容器不可用时由该环境 fail-closed，绝不能回退到宿主机或新建其他容器。
+    """
+    if not _in_child_context():
+        return False
+    return (_MODE.get() or _config_default()) == SANDBOX_DOCKER
+
+
 def effective_mode() -> Optional[str]:
     """``None`` = run as-is; ``docker``; ``local``; ``user`` = the setpriv/runuser track below."""
     if not _in_child_context():

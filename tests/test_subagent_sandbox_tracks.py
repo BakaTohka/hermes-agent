@@ -444,5 +444,241 @@ class LocalMemoryCapTest(_SandboxCase):
         self.assertFalse(any(str(x).startswith("MemoryMax=") for x in plain))
 
 
+class SandboxDockerEnvironmentTest(_SandboxCase):
+    """SandboxDockerEnvironment：绑定常驻 hermes-sandbox 的原生 DockerEnvironment 链路。"""
+
+    def _info(self, env_file=None):
+        return {"docker": "/usr/bin/docker", "container": "hermes-sandbox", "workspace": WORKSPACE,
+                "home": HOME, "env_file": env_file}
+
+    def _make_env(self, env_file=None):
+        from unittest import mock
+        from agent import subagent_sandbox_docker as dk
+        with mock.patch.object(dk, "resolve", return_value=self._info(env_file)), \
+             mock.patch.object(dk.SandboxDockerEnvironment, "init_session", return_value=None):
+            return dk.SandboxDockerEnvironment(cwd="/workspace", timeout=30, task_id="child-1")
+
+    def test_binds_existing_container_and_disables_host_filesystem(self):
+        env = self._make_env()
+        self.assertIs(env.uses_host_filesystem, False)
+        self.assertEqual(env._container_id, "hermes-sandbox")
+        self.assertEqual(env._docker_exe, "/usr/bin/docker")
+        self.assertEqual(env._task_id, "child-1")
+        self.assertEqual(env.cwd, "/workspace")
+        self.assertFalse(env._profile_scoped_passthrough)
+        self.assertFalse(env._persist_across_processes)
+        self.assertFalse(env._recreate_container())
+
+    def test_run_bash_passes_env_file_only_and_no_host_env(self):
+        from unittest import mock
+        from agent import subagent_sandbox_docker as dk
+        env = self._make_env("/home/x/sandbox.env")
+        captured = {}
+
+        def fake_popen(cmd, stdin_data=None, **kw):
+            captured["cmd"], captured["kw"] = list(cmd), dict(kw)
+            return SimpleNamespace()
+
+        with mock.patch.object(dk, "_popen_bash", side_effect=fake_popen):
+            env._run_bash("echo hi", login=False, timeout=5)
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[:2], ["/usr/bin/docker", "exec"])
+        self.assertIn("--env-file", cmd)
+        self.assertIn("/home/x/sandbox.env", cmd)
+        self.assertIn("hermes-sandbox", cmd)
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"], ["HERMES_SANDBOX=docker"])
+        self.assertEqual(captured["kw"], {})  # 不向 docker 客户端/容器透传宿主 env
+
+    def test_cleanup_never_stops_or_removes_the_shared_container(self):
+        from unittest import mock
+        from agent import subagent_sandbox_docker as dk
+        env = self._make_env()
+        calls = []
+
+        def fake_run(argv, *a, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(dk.SandboxDockerEnvironment, "stop_all_processes", return_value=None) as stop, \
+             mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch("subprocess.Popen", side_effect=AssertionError("cleanup must not spawn")):
+            env.cleanup()
+        stop.assert_called_once()
+        flat = [str(x) for argv in calls for x in argv]
+        self.assertNotIn("stop", flat)
+        self.assertNotIn("rm", flat)
+        self.assertIsNone(env._container_id)
+
+    def test_unavailable_container_fails_closed(self):
+        from unittest import mock
+        from agent import subagent_sandbox_docker as dk
+        with mock.patch.object(dk, "resolve", return_value=None):
+            with self.assertRaises(dk.EnvironmentConnectionError):
+                dk.SandboxDockerEnvironment(task_id="child-1")
+
+
+class DockerTrackBackendTest(_SandboxCase):
+    """_build_docker_env 仅在 docker 轨道返回 SandboxDockerEnvironment；容器不可用 fail-closed。"""
+
+    def test_docker_track_inactive_in_main_session_and_local_child(self):
+        from agent import subagent_sandbox as sb
+        self.assertFalse(sb.docker_track_active())
+        self.as_child("local")
+        self.assertFalse(sb.docker_track_active())
+
+    def test_build_docker_env_returns_sandbox_env_on_docker_track(self):
+        from unittest import mock
+        from terminal_backends import backends
+        from agent import subagent_sandbox_docker as dk
+        self.docker(True)
+        self.sb._config_default = lambda: "docker"  # ty: ignore[invalid-assignment]
+        self.as_child("docker")
+        with mock.patch.object(dk.SandboxDockerEnvironment, "init_session", return_value=None):
+            env = backends._build_docker_env(
+                image="img", cwd="/workspace", timeout=10, cc={}, task_id="child-1", host_cwd=None)
+        self.assertIsInstance(env, dk.SandboxDockerEnvironment)
+
+    def test_build_docker_env_fails_closed_when_container_unavailable(self):
+        from terminal_backends import backends
+        from agent import subagent_sandbox_docker as dk
+        self.sb._config_default = lambda: "docker"  # ty: ignore[invalid-assignment]
+        self.docker(False)
+        self.as_child("docker")
+        with self.assertRaises(dk.EnvironmentConnectionError):
+            backends._build_docker_env(
+                image="img", cwd="/workspace", timeout=10, cc={}, task_id="child-1", host_cwd=None)
+
+
+class ChildRunDockerTrackTest(_SandboxCase):
+    """child_run：docker 轨道注册/清理 per-task override，且不注册宿主容器别名。"""
+
+    def _child(self):
+        return SimpleNamespace(
+            _delegate_sandbox="docker", _subagent_id="sa-1-abc", session_id="sess-1",
+            _delegate_profile_home=None, tool_progress_callback=None,
+        )
+
+    def _parent(self):
+        return SimpleNamespace(_current_task_id="parent-task")
+
+    def test_seed_workspace_registers_override_and_skips_container_alias(self):
+        from unittest import mock
+        from agent.subagents.child_run import _ChildRun
+        from tools import terminal_tool as tt
+        run = _ChildRun(self._child(), self._parent(), 0, "goal", "sa-1-abc", None)
+        try:
+            with mock.patch("agent.subagents.child_run._create_isolated_worktree", return_value=None), \
+                 mock.patch("agent.subagents.resumable.record_start", return_value=None), \
+                 mock.patch("agent.subagents.resumable.checkpoint", return_value=None):
+                run.seed_workspace()
+            self.assertEqual(tt.resolve_task_overrides(run.child_task_id),
+                             {"env_type": "docker", "cwd": "/workspace"})
+            self.assertEqual(tt.get_session_cwd(run.child_task_id), "/workspace")
+            self.assertNotIn(run.child_task_id, tt._container_aliases)
+        finally:
+            tt.clear_task_env_overrides(run.child_task_id)
+
+    def test_close_resources_clears_override_and_env_cache(self):
+        from unittest import mock
+        from agent.subagents.child_run import _ChildRun
+        from tools import terminal_tool as tt
+        run = _ChildRun(self._child(), self._parent(), 0, "goal", "sa-1-abc", None)
+        run.child_task_id = "sa-1-abc"
+        tt.register_task_env_overrides(run.child_task_id, {"env_type": "docker", "cwd": "/workspace"})
+
+        class FakeEnv:
+            _owner_hermes_home = None
+            cleaned = False
+
+            def cleanup(self, **kw):
+                self.cleaned = True
+
+        fake_env = FakeEnv()
+        tt._active_environments[run.child_task_id] = fake_env
+        try:
+            with mock.patch("agent.subagents.child_run._close_child"), \
+                 mock.patch("tools.code_kernel.shutdown_kernels_for_delegated_child"), \
+                 mock.patch("agent.relay_runtime.get_runtime", return_value=None), \
+                 mock.patch("agent.relay_runtime.current_profile_key", return_value="test"), \
+                 mock.patch("agent.relay_runtime.SESSION_COORDINATOR.has_active_turn", return_value=True):
+                run.close_resources()
+            self.assertEqual(tt.resolve_task_overrides(run.child_task_id), {})
+            self.assertIsNone(tt.tool_session_cwd(run.child_task_id))
+            self.assertNotIn(run.child_task_id, tt._active_environments)
+            self.assertTrue(fake_env.cleaned)
+        finally:
+            tt._active_environments.pop(run.child_task_id, None)
+            tt.clear_task_env_overrides(run.child_task_id)
+
+
+class ExecuteCodeAndPathOverrideTest(_SandboxCase):
+    """execute_code / workspace_paths 必须按 task override 识别 docker 轨道。"""
+
+    def test_execute_code_uses_task_override_env_type(self):
+        from unittest import mock
+        from tools import terminal_tool as tt
+        import tools.code_execution_tool as ce
+        task_id = "child-code-1"
+        tt.register_task_env_overrides(task_id, {"env_type": "docker", "cwd": "/workspace"})
+        try:
+            with mock.patch.object(tt, "_get_env_config", return_value={"env_type": "local", "timeout": 30}), \
+                 mock.patch.object(tt, "_docker_has_host_access", return_value=False), \
+                 mock.patch("approval.gate.check_execute_code_guard", return_value={"approved": True}) as guard, \
+                 mock.patch("agent.deadline.run_bounded_sync",
+                            return_value=SimpleNamespace(timed_out=False, value=False)), \
+                 mock.patch("hermes_cli.observability.shared_metrics_loop.record_execution_backend",
+                            side_effect=lambda _n, _k, value: value), \
+                 mock.patch.object(ce, "_execute_remote", return_value="REMOTE") as remote, \
+                 mock.patch.object(ce, "_load_config", return_value={"timeout": 30}):
+                out = ce.execute_code("print(1)", task_id=task_id)
+            self.assertEqual(out, "REMOTE")
+            remote.assert_called_once()
+            self.assertEqual(guard.call_args.args[1], "docker")
+        finally:
+            tt.clear_task_env_overrides(task_id)
+
+    def test_workspace_paths_resolve_container_workspace_from_override(self):
+        from unittest import mock
+        from tools import terminal_tool as tt
+        from terminal_backends import workspace_paths as wp
+        task_id = "child-paths-1"
+        tt.register_task_env_overrides(task_id, {"env_type": "docker", "cwd": "/workspace"})
+        try:
+            with mock.patch.object(tt, "_get_env_config", return_value={"env_type": "local", "cwd": "/root"}):
+                with tt._env_lock:
+                    tt._active_environments.pop(tt._resolve_container_task_id(task_id), None)
+                self.assertEqual(wp._terminal_env_type_for_task(task_id), "docker")
+                self.assertTrue(wp._uses_container_paths(task_id))
+                self.assertEqual(str(wp._resolve_path_for_task("foo.txt", task_id)), "/workspace/foo.txt")
+        finally:
+            tt.clear_task_env_overrides(task_id)
+
+
+class TerminalWrapSkipTest(_SandboxCase):
+    """terminal_tool 不再对 SandboxDockerEnvironment 套 wrap_terminal_command（避免双重 docker exec）。"""
+
+    def test_sandbox_docker_environment_skips_extra_wrap(self):
+        from unittest import mock
+        from agent import subagent_sandbox_docker as dk
+        from tools import terminal_tool as tt
+        with mock.patch.object(dk, "resolve", return_value={"docker": "/usr/bin/docker",
+                                                            "container": "hermes-sandbox",
+                                                            "workspace": WORKSPACE, "home": HOME,
+                                                            "env_file": None}), \
+             mock.patch.object(dk.SandboxDockerEnvironment, "init_session", return_value=None):
+            env = dk.SandboxDockerEnvironment(cwd="/workspace", timeout=30, task_id="child-1")
+        with mock.patch("agent.subagent_sandbox.wrap_terminal_command", side_effect=AssertionError("wrapped")):
+            out = tt._subagent_sandbox_wrap(env, "pwd", "/workspace", None, host_local=False)
+        self.assertEqual(out, "pwd")
+
+    def test_other_environment_still_uses_wrap(self):
+        from unittest import mock
+        from tools import terminal_tool as tt
+        with mock.patch("agent.subagent_sandbox.wrap_terminal_command", return_value="WRAPPED") as wrap:
+            out = tt._subagent_sandbox_wrap(SimpleNamespace(), "pwd", "/root", None, host_local=False)
+        self.assertEqual(out, "WRAPPED")
+        wrap.assert_called_once_with("pwd", "/root", workdir=None)
+
+
 if __name__ == "__main__":
     unittest.main()

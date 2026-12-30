@@ -140,6 +140,13 @@ def _build_local_env(*, cwd, timeout, local_config=None, **_):
 
 
 def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
+    # subagent-sandbox-docker: delegate_task 的 docker 轨道绑定常驻容器 hermes-sandbox，
+    # 让 terminal / 文件工具 / execute_code 全部走原生 DockerEnvironment 链路；容器不可用时
+    # SandboxDockerEnvironment 构造即 fail-closed，不回退宿主机，也不创建新容器。
+    from agent.subagent_sandbox import docker_track_active
+    if docker_track_active():
+        from agent.subagent_sandbox_docker import SandboxDockerEnvironment
+        return SandboxDockerEnvironment(cwd=cwd, timeout=timeout, task_id=task_id)
     from tools.terminal_tool import (_docker_session_isolation_enabled, _has_isolation_overrides,
                                      _maybe_reap_docker_orphans)
     # One-shot reaper for labeled containers orphaned by prior Hermes processes that died before
@@ -300,8 +307,11 @@ def bound_env_type(overrides: dict[str, Any]) -> Optional[str]:
 
 
 def task_env_type(config: dict[str, Any], overrides: dict[str, Any]) -> str:
-    """The backend a task runs on: its bound backend override, else the configured one."""
-    return bound_env_type(overrides) or config["env_type"]
+    """The backend a task runs on: its explicit ``env_type`` override, else the configured one."""
+    override = overrides.get("env_type")
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    return config["env_type"]
 
 
 def _build_hosted_env(*, env_type, image, cwd, timeout, cc, **_):

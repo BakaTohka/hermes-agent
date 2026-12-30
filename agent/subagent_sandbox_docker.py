@@ -55,6 +55,11 @@ import time
 import uuid
 from typing import Any, Optional
 
+from terminal_backends.docker import DockerEnvironment
+from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
+from terminal_backends.environment_output import _popen_bash
+from terminal_backends.remote_common import bash_argv, record_exec_group
+
 logger = logging.getLogger("agent.subagent_sandbox_docker")
 
 DEFAULT_CONTAINER = "hermes-sandbox"
@@ -206,6 +211,91 @@ def resolve() -> Optional[dict[str, Any]]:
 def available() -> bool:
     """docker 轨道当前是否可用。"""
     return resolve() is not None
+
+
+class SandboxDockerEnvironment(DockerEnvironment):
+    """把 delegate_task 的 docker 轨道接入原生 DockerEnvironment 执行链路。
+
+    职责：让 ``terminal``、``read_file``/``write_file``/``patch``/``search_files`` 与
+    ``execute_code`` 全部在同一个常驻容器 ``hermes-sandbox`` 内通过 ``docker exec`` 执行，
+    彻底消除宿主机 root 读写。
+
+    边界与防坑：
+    - 只绑定 :func:`resolve` 安全闸校验过的现有容器，绝不新建/替换容器；
+    - ``uses_host_filesystem = False``，文件工具全部走容器内命令；
+    - 只通过 ``docker exec --env-file`` 注入 ``keys/sandbox.env``，不转发任何宿主环境变量；
+    - ``cleanup()`` 只清理本环境启动的子进程与会话状态，绝不 stop/rm 共享容器；
+    - 容器不可用时构造即抛 :class:`EnvironmentConnectionError`，fail-closed 不回退宿主机。
+    """
+
+    uses_host_filesystem = False
+    # 禁止 profile-scoped passthrough：容器内只应有 sandbox.env 显式声明的变量。
+    _profile_scoped_passthrough = False
+    _passwordless_sudo_probe_supported = False
+
+    def __init__(self, *, cwd: str = CONTAINER_WORKSPACE, timeout: int = 180,
+                 task_id: str = "default", **_ignored: Any):
+        info = resolve()
+        if info is None:
+            raise EnvironmentConnectionError(
+                "subagent-sandbox: the sandbox container is not available; refusing to run "
+                "docker-track delegate_task work on the host. Start hermes-sandbox "
+                "(~/.hermes/sandbox/manage.sh up) and retry."
+            )
+        # 跳过 DockerEnvironment.__init__：它会创建/复用新容器；这里只绑定现有容器，
+        # 仅调用 BaseEnvironment.__init__ 建立会话快照/cwd 跟踪等公共状态。
+        BaseEnvironment.__init__(self, cwd=CONTAINER_WORKSPACE, timeout=timeout)
+        self._task_id = task_id
+        self._docker_exe = info["docker"]
+        self._container_id = info["container"]  # 容器名可直接交给 docker exec
+        self._sandbox_env_file = info.get("env_file")
+        self._persistent = True  # 共享容器常驻，本对象跨轮次复用（子代理退出时由清理逻辑摘除缓存）
+        self._persist_across_processes = False  # 不参与跨进程复用，也不触发重建
+        self._session_scoped = False
+        self._forward_env = []
+        self._env = {}
+        self._init_unset_passthrough_names = ()
+        self._init_env_values = {}
+        self._workspace_dir = None
+        self._home_dir = None
+        self._sandbox_mounts = []
+        self._image = ""
+        self._image_pinned = False
+        self._labels = {}
+        self.init_session()
+
+    def _resolve_passthrough_env(self) -> tuple[dict[str, str], set[str]]:
+        """禁用宿主环境变量透传：容器变量只来自 --env-file 与固定标记。"""
+        return {}, set()
+
+    def _run_bash(self, cmd_string: str, *, login: bool = False,
+                  timeout: int = 120, stdin_data: str | None = None) -> Any:
+        """在共享容器内执行命令：仅附带 --env-file 与沙箱标记，不转发宿主环境变量。"""
+        assert self._container_id, "Sandbox container not bound"
+        cmd = [self._docker_exe, "exec", "-w", "/"]
+        if stdin_data is not None:
+            cmd.append("-i")
+        if self._sandbox_env_file:
+            cmd.extend(["--env-file", self._sandbox_env_file])
+        cmd.extend(["-e", CONTAINER_ENV_MARKER])
+        pidfile = f"{self.get_temp_dir().rstrip('/')}/.hermes-exec-{uuid.uuid4().hex}.pid"
+        cmd.extend([self._container_id, *bash_argv(record_exec_group(cmd_string, pidfile), login)])
+        proc = _popen_bash(cmd, stdin_data)
+        proc._hermes_exec_pidfile = pidfile  # ty: ignore[missing-attribute]  # kill metadata, not a pipe
+        return proc
+
+    def _recreate_container(self) -> bool:
+        """共享容器不可替换：容器消失时保持 fail-closed，绝不新建容器。"""
+        return False
+
+    def cleanup(self, *, force_remove: bool = False):
+        """只清理本环境的子进程/会话状态；绝不 stop/rm 共享的 hermes-sandbox 容器。"""
+        try:
+            self.stop_all_processes()
+        except Exception:
+            logger.debug("subagent_sandbox_docker: stop_all_processes failed", exc_info=True)
+        # 丢弃容器句柄：清理后若被误用会立即失败（fail-closed），且 __del__ 再次调用是幂等的。
+        self._container_id = None
 
 
 def container_cwd(cwd: str, workspace: str) -> Optional[str]:
