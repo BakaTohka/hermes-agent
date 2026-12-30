@@ -16,7 +16,7 @@
 - 绝不改写 ``SOUL.md`` / ``MEMORY.md`` / ``USER.md``，也绝不碰 Core 层（core.md）；
 - 输出统一过滤密钥、凭据、密码、病名 / 病历等敏感内容；
 - ``merge_ids`` 只归档（写 archived_at）不删除，且只接受当前活跃的 decay 条目；
-- 网络 / 模型 / JSON 解析失败时静默降级，仅写 ``consolidate.log``（只记异常类型，不记内容），
+- 网络 / 模型 / JSON 解析失败时静默降级，仅写 ``consolidate.log``（只记异常类型与脱敏后的简短原因，不记内容），
   返回 ``ok=False``，不抛出异常，绝不阻断后续的 ``snapshot`` 刷新；
 - ``--dry-run`` 与可注入的 ``llm`` 客户端方便离线测试。
 
@@ -58,7 +58,9 @@ MAX_ENTRY_CHARS = 240
 MAX_ENTRIES = 60
 REQUEST_TIMEOUT_S = 60.0
 MAX_RESPONSE_BYTES = 200_000
-MAX_OUTPUT_TOKENS = 900
+# 路由组里可能落到带推理的模型：reasoning 也计入 max_tokens，900 会被推理吃光导致
+# content 为空 / finish_reason=length（2026-12-31 实测），留足余量到 2000。
+MAX_OUTPUT_TOKENS = 2000
 
 # 敏感内容过滤：密钥 / 凭据 / 密码类，以及病名 / 病历类。
 # 命中的洞察整条丢弃，命中的反思句子单独删掉，宁缺毋滥。
@@ -70,6 +72,20 @@ SECRET_RE = re.compile(
 HEALTH_RE = re.compile(
     r"(病历|病史|诊断|确诊|处方|住院|手术|癌|肿瘤|白血病|艾滋|梅毒|乙肝|丙肝|结核|肺炎"
     r"|抑郁|焦虑症|双相|精神分裂|糖尿病|高血压|心脏病|尿毒症|结石|骨折|发烧|感冒|新冠)")
+
+# 配置文件里的凭据引用（如 ${HERMES_DELEGATION_API_KEY} / ${env:NAME}）。
+# cron 子进程不会继承 gateway 的内部密钥环境变量（会被子进程环境策略剥离），
+# 因此 load_config() 可能把它留成字面量，需要从这里补解析。
+_ENV_REF_ONLY_RE = re.compile(r"^\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+# consolidate.log 脱敏规则：只匹配密钥形态和显式 key=value，避免误伤普通中文原因。
+_LOG_SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|bearer\s+\S+"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)\s*[:=]\s*\S+)",
+    re.IGNORECASE)
+_LOG_OPAQUE_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
+MAX_LOG_REASON_CHARS = 200
 
 # 固定的系统提示词：字节稳定、简体中文、严格 JSON 输出。
 SYSTEM_PROMPT = """你是十香（夜刀神十香）的睡眠期记忆整理模块，在深夜替她安静地回看最近几天。
@@ -86,6 +102,23 @@ SYSTEM_PROMPT = """你是十香（夜刀神十香）的睡眠期记忆整理模�
 
 class ConsolidateError(Exception):
     """固化流程中可预期的失败（端点不可用、模型返回无法解析等）。"""
+
+
+def _short_error(exc: BaseException) -> str:
+    """生成可写入 consolidate.log 的简短错误原因（类型名 + 脱敏消息，≤200 字）。
+
+    只展开 ConsolidateError 的消息（都是受控短句，不含模型内容）；其它异常只记类型名，
+    避免把任意异常文本（可能夹带文件/模型内容）落进日志。凭据形态统一替换为 [redacted]。
+    """
+    name = type(exc).__name__
+    if not isinstance(exc, ConsolidateError):
+        return name
+    reason = re.sub(r"\s+", " ", str(exc)).strip()
+    if not reason:
+        return name
+    reason = _LOG_SECRET_RE.sub("[redacted]", reason)
+    reason = _LOG_OPAQUE_TOKEN_RE.sub("[redacted]", reason)
+    return f"{name}: {reason[:MAX_LOG_REASON_CHARS]}"
 
 
 # ---------- 输入收集 ----------
@@ -155,27 +188,74 @@ def build_messages(diaries, entries, now_dt):
 
 # ---------- 模型调用与解析 ----------
 
+def _resolve_api_key(creds: dict) -> dict:
+    """把端点里的 api_key 引用展开成可用值，返回新字典（不修改入参、不打印凭据）。
+
+    cron 子进程环境里没有 HERMES_DELEGATION_API_KEY 等内部密钥变量（Hermes 子进程环境
+    策略会剥离它们），所以 config 里的 ``${VAR}`` 可能保持字面量；这里用
+    get_env_value_prefer_dotenv 从 ~/.hermes/.env 或进程环境补解析。解析不到时抛出的
+    错误只含变量名，不含任何密钥值。
+    """
+    api_key = str(creds.get("api_key") or "").strip()
+    if api_key.startswith("${") and api_key.endswith("}"):
+        match = _ENV_REF_ONLY_RE.match(api_key)
+        if not match:
+            raise ConsolidateError("unsupported api_key reference")
+        env_name = match.group(1)
+        try:
+            from hermes_cli.config import get_env_value_prefer_dotenv
+            resolved = (get_env_value_prefer_dotenv(env_name) or "").strip()
+        except Exception:
+            resolved = ""
+        if not resolved:
+            raise ConsolidateError(f"env var {env_name} is not set")
+        api_key = resolved
+    if not api_key:
+        raise ConsolidateError("missing api credential")
+    resolved_creds = dict(creds)
+    resolved_creds["api_key"] = api_key
+    return resolved_creds
+
+
 def resolve_endpoint():
     """解析 OpenAI 兼容端点：优先复用 reflex 的 delegation 路由，失败再读配置块。
 
-    只返回 {model, base_url, api_key, api_mode}，错误信息里绝不带凭据。
+    返回 {model, base_url, api_key, api_mode}，其中 api_key 的 ${VAR} 引用会补解析
+    （cron 子进程没有内部密钥环境变量）。错误信息只含简短原因，绝不带凭据。
     """
+    errors = []
     try:
         from tools.watchers import reflex
-        return dict(reflex.resolve_endpoint())
-    except Exception as first:
-        pass
+        return _resolve_api_key(dict(reflex.resolve_endpoint()))
+    except Exception as exc:
+        errors.append(_short_error(exc))
     try:
         from hermes_cli.config import load_config
         config = load_config()
         for block in (config.get("delegation") or {}, config.get("model") or {}):
-            if isinstance(block, dict) and block.get("base_url") and block.get("api_key") and block.get("model"):
-                return {"model": block["model"], "base_url": block["base_url"],
-                        "api_key": block["api_key"],
-                        "api_mode": block.get("api_mode") or "chat_completions"}
-    except Exception:
-        pass
-    raise ConsolidateError("no usable endpoint")
+            if not isinstance(block, dict):
+                continue
+            base_url = str(block.get("base_url") or "").strip()
+            model = str(block.get("model") or block.get("default") or "").strip()
+            api_key = str(block.get("api_key") or "").strip()
+            if not api_key:
+                key_env = str(block.get("key_env") or block.get("api_key_env") or "").strip()
+                if key_env:
+                    api_key = "${" + key_env + "}"
+            if not (base_url and model and api_key):
+                continue
+            try:
+                return _resolve_api_key({
+                    "model": model, "base_url": base_url, "api_key": api_key,
+                    "api_mode": block.get("api_mode") or "chat_completions",
+                })
+            except ConsolidateError as exc:
+                errors.append(_short_error(exc))
+    except Exception as exc:
+        errors.append(_short_error(exc))
+    unique_errors = list(dict.fromkeys(errors))
+    suffix = f" ({'; '.join(unique_errors)})" if unique_errors else ""
+    raise ConsolidateError("no usable endpoint" + suffix)
 
 
 def complete(messages, endpoint=None, timeout: float = REQUEST_TIMEOUT_S) -> str:
@@ -197,13 +277,28 @@ def complete(messages, endpoint=None, timeout: float = REQUEST_TIMEOUT_S) -> str
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        raise ConsolidateError(f"HTTP {exc.code}") from None
+        # 只取 error.type 这类简短标识辅助排障，不把响应正文写进异常/日志。
+        detail = ""
+        try:
+            err = json.loads((exc.read(4096) or b"").decode("utf-8", "replace")).get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("type") or "").strip()
+        except Exception:
+            detail = ""
+        raise ConsolidateError(f"HTTP {exc.code}" + (f" {detail}" if detail else "")) from None
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise ConsolidateError(type(exc).__name__) from None
     try:
-        return json.loads(raw)["choices"][0]["message"]["content"]
+        choice = json.loads(raw)["choices"][0]
+        content = choice["message"]["content"]
+        finish_reason = choice.get("finish_reason")
     except (ValueError, KeyError, IndexError, TypeError):
         raise ConsolidateError("unreadable completion") from None
+    if not isinstance(content, str) or not content.strip():
+        # finish_reason=length 表示 token 预算被推理耗尽，输出空内容；原因写清楚便于排障。
+        hint = f" (finish_reason={finish_reason})" if finish_reason else ""
+        raise ConsolidateError("empty content" + hint)
+    return content
 
 
 def parse_json_object(text):
@@ -342,7 +437,7 @@ def write_reflection(data_dir: Path, text: str, now_dt) -> Path:
 
 
 def _log(data_dir: Path, message: str) -> None:
-    """记录降级日志；只写异常类型或简短原因，绝不写模型内容或凭据。"""
+    """记录降级日志；只写脱敏后的简短原因，绝不写模型内容或凭据。"""
     try:
         with _mood.write_lock(Path(data_dir) / "consolidate.lock"):
             with (Path(data_dir) / "consolidate.log").open("a", encoding="utf-8") as f:
@@ -376,9 +471,11 @@ def run(*, data_dir=None, diary_dir=None, days: int = 3, now_dt=None, dry_run: b
             payload = parse_json_object(raw)
             plan = validate_payload(payload, active)
         except Exception as exc:
-            _log(store.dir, f"skipped: {type(exc).__name__}")
-            return {"ok": False, "error": type(exc).__name__, "added": [], "archived": [],
-                    "reflection_path": None, "insights": [], "merge_ids": [], "reflection": ""}
+            reason = _short_error(exc)
+            _log(store.dir, f"skipped: {reason}")
+            return {"ok": False, "error": type(exc).__name__, "reason": reason,
+                    "added": [], "archived": [], "reflection_path": None,
+                    "insights": [], "merge_ids": [], "reflection": ""}
 
         if dry_run:
             return {"ok": True, "dry_run": True, "added": [], "archived": [],
@@ -412,9 +509,11 @@ def run(*, data_dir=None, diary_dir=None, days: int = 3, now_dt=None, dry_run: b
                 "insights": plan["insights"], "merge_ids": plan["merge_ids"],
                 "reflection": plan["reflection"]}
     except Exception as exc:  # 兜底：读盘等意外错误也不能中断夜间任务
-        _log(store.dir, f"failed: {type(exc).__name__}")
-        return {"ok": False, "error": type(exc).__name__, "added": [], "archived": [],
-                "reflection_path": None, "insights": [], "merge_ids": [], "reflection": ""}
+        reason = _short_error(exc)
+        _log(store.dir, f"failed: {reason}")
+        return {"ok": False, "error": type(exc).__name__, "reason": reason,
+                "added": [], "archived": [], "reflection_path": None,
+                "insights": [], "merge_ids": [], "reflection": ""}
 
 
 # ---------- 命令行 ----------
@@ -438,7 +537,8 @@ def main(argv=None, data_dir_override=None, diary_dir_override=None, llm=None) -
             print(f"夜间沉淀：新增 {len(result['added'])} 条，归档 {len(result['archived'])} 条，"
                   f"反思{'已写' if result['reflection_path'] else '未写'}")
     else:
-        print(f"夜间沉淀已跳过（{result.get('error')}），不影响后续快照", file=sys.stderr)
+        detail = result.get("reason") or result.get("error")
+        print(f"夜间沉淀已跳过（{detail}），不影响后续快照", file=sys.stderr)
     return 0  # 静默降级：无论成功失败都以 0 退出，避免阻断夜间脚本
 
 
