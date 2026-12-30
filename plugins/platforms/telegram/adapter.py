@@ -319,6 +319,7 @@ from plugins.platforms.telegram.rich_parts import edit_rich_parts, resume_rich_p
 
 from plugins.platforms.telegram.telegram_chunking import (
     separate_chunk_indicator_from_fence as _separate_chunk_indicator_from_fence, split_formatted_mdv2, split_raw_carrying_emphasis)
+from plugins.platforms.telegram.telegram_paragraphs import split_casual_paragraphs
 from plugins.platforms.telegram.telegram_split import _strip_mdv2, quotable_text
 
 
@@ -3426,11 +3427,58 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 if rich_result.success:
                     await self._retrigger_typing(chat_id, metadata)
                 return rich_result
+            # 短闲聊按空行拆成多条气泡：仅 human_delay 启用且未被 extra.split_paragraphs 关闭时；
+            # 结构化内容或长文由 split_casual_paragraphs 返回 None，自动落回原有整条发送。
+            if self._casual_paragraph_split_enabled():
+                paragraphs = split_casual_paragraphs(content)
+                if paragraphs:
+                    return await self._send_casual_paragraphs(
+                        chat_id, paragraphs, delivered, reply_to, metadata, error_types)
             # Entities cut by a split are closed and reopened; the (N/M) markers come back MarkdownV2-escaped.
             chunks = split_formatted_mdv2(self.format_message(content), self.MAX_MESSAGE_LENGTH, self.truncate_message, utf16_len)
             if as_file := await hand_off_split(self, chat_id, content, len(chunks), reply_to=reply_to, metadata=metadata):
                 return as_file  # a refused rich send re-split past the cap: one file instead (#152012)
             return await self._send_chunks(chat_id, chunks, delivered, reply_to, metadata, error_types)
+        except Exception as e:
+            classified = classify_send_exception(self, e)
+            return self._with_partial_send(classified, chunks[len(delivered):], delivered, tail_certain=classified.retryable)
+
+    def _casual_paragraph_split_enabled(self) -> bool:
+        """短闲聊拆多气泡开关：human_delay 已启用（mode != off）且未被 extra.split_paragraphs 关闭。
+
+        ``_human_delay_range_ms`` 由 runner 按 profile 的 human_delay 配置安装；``None`` 即 off。
+        ``telegram.extra.split_paragraphs: false`` 可在保留停顿的同时显式关闭拆段。
+        """
+        if getattr(self, "_human_delay_range_ms", None) is None:
+            return False
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        raw = extra.get("split_paragraphs")
+        if raw is None:
+            return True
+        if isinstance(raw, str):
+            return raw.strip().lower() not in {"false", "0", "no", "off"}
+        return bool(raw)
+
+    async def _send_casual_paragraphs(
+        self, chat_id: str, paragraphs: list[str], delivered: list[str], reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]], error_types: tuple) -> SendResult:
+        """把短闲聊逐段格式化后复用 ``_send_chunks`` 发送，段间按 ``human_delay`` 自然停顿。
+
+        每段单独发送，第 2 段起发送前先重发 typing（fire-and-forget、已有节流），再 sleep 一个
+        human_delay 随机值。失败时沿用原分块路径的 ``partial_overflow`` 契约，把未发段落挂回结果，
+        保证上层可续发剩余段落。
+        """
+        chunks = [self.format_message(paragraph) for paragraph in paragraphs]
+        try:
+            result: Optional[SendResult] = None
+            for index, chunk in enumerate(chunks):
+                if index:
+                    await self._retrigger_typing(chat_id, metadata)
+                    await asyncio.sleep(self._get_human_delay())
+                result = await self._send_chunks(chat_id, [chunk], delivered, reply_to, metadata, error_types)
+                if not result.success:
+                    return self._with_partial_send(result, chunks[len(delivered):], delivered)
+            return result if result is not None else SendResult(success=False, error="empty_paragraphs")
         except Exception as e:
             classified = classify_send_exception(self, e)
             return self._with_partial_send(classified, chunks[len(delivered):], delivered, tail_certain=classified.retryable)
