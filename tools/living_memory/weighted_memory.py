@@ -53,6 +53,10 @@ ARCHIVE_THRESHOLD = 0.15
 MIN_AGE_DAYS_BEFORE_ARCHIVE = 14
 # 每日常驻快照中衰减层内容的字数预算（核心层不计入，始终完整保留）。
 SNAPSHOT_CHAR_BUDGET = 1500
+# 睡眠期固化（consolidate.py）写入的沉淀标签，以及快照里紧凑小节的行数 / 字数上限。
+CONSOLIDATION_TAG = "sleep-consolidation"
+SNAPSHOT_CONSOLIDATION_MAX_LINES = 3
+SNAPSHOT_CONSOLIDATION_MAX_CHARS = 240
 # 写入时的三档重要度与情绪强度。
 IMPORTANCE_LEVELS = {"high": 0.9, "medium": 0.6, "low": 0.3}
 EMOTION_LEVELS = {"high": 0.9, "medium": 0.5, "low": 0.1}
@@ -270,6 +274,24 @@ class MemoryStore:
 
         return self._mutate(fn)
 
+    def archive_many(self, ids, now_dt=None):
+        """按 id 批量归档（只写 archived_at，不删除）；不存在或已归档的 id 会被忽略。
+
+        供睡眠期固化合并重复 / 琐碎旧条目使用：归档后仍留在 jsonl 里，检索命中可浮回。
+        """
+        wanted = {str(i) for i in (ids or []) if i}
+        now_dt = now_dt or _mood.now()
+
+        def fn(entries):
+            archived = []
+            for entry in entries:
+                if entry["id"] in wanted and not entry.get("archived_at"):
+                    entry["archived_at"] = _mood.iso(now_dt)
+                    archived.append(entry["id"])
+            return archived
+
+        return self._mutate(fn)
+
     # -- Core 层 --
 
     def core_text(self) -> str:
@@ -331,7 +353,10 @@ class MemoryStore:
 
         entries = self.load()
         core = self.core_text()
-        decay = sorted((e for e in entries if layer_of(e) == DECAY),
+        consolidations = latest_consolidations(entries)
+        # 睡眠沉淀单独用紧凑小节展示，不重复混进「最近该记得的」列表。
+        decay = sorted((e for e in entries if layer_of(e) == DECAY
+                        and CONSOLIDATION_TAG not in e.get("tags", [])),
                        key=lambda e: (-weight(e, now_dt), e["last_seen_at"]))
         lines, used = [], 0
         for entry in decay:
@@ -346,6 +371,10 @@ class MemoryStore:
                f"# 十香的常驻记忆（{now_dt:%Y-%m-%d}）", ""]
         if core:
             out += ["## 一直要记住的", "", core, ""]
+        if consolidations:
+            c_lines = format_consolidation_lines(consolidations)
+            if c_lines:
+                out += ["## 睡前沉淀", ""] + c_lines + [""]
         out += ["## 最近该记得的（择要）", ""]
         out += lines if lines else ["（暂时没有）"]
         text = "\n".join(out) + "\n"
@@ -382,6 +411,46 @@ def format_entry(entry: dict) -> str:
     tags = "、".join(entry.get("tags", []))
     suffix = f"（{tags}）" if tags else ""
     return f"- 【{KIND_LABEL[entry['kind']]}】{entry['text']}{suffix}"
+
+
+def latest_consolidations(entries):
+    """返回最新一批活跃的 sleep-consolidation 沉淀条目（同一次夜间固化写入的共享时间戳）。
+
+    没有时返回空列表；同一批可能有多条洞察，一起进快照小节更完整，也避免随机只挑中一条。
+    """
+    candidates = [e for e in entries
+                  if layer_of(e) == DECAY and CONSOLIDATION_TAG in e.get("tags", [])]
+    if not candidates:
+        return []
+
+    def stamp(entry):
+        value = entry.get("created_at") or entry.get("last_seen_at") or ""
+        try:
+            return _mood.parse_iso(value).timestamp()
+        except Exception:
+            return 0.0
+
+    latest = max(stamp(e) for e in candidates)
+    return [e for e in candidates if stamp(e) == latest]
+
+
+def format_consolidation_lines(source):
+    """把最新一批睡眠沉淀压成最多 3 行、总字数受限的紧凑小节条目，保持每日快照精简。"""
+    items = source if isinstance(source, list) else [source]
+    raw = re.sub(r"\s+", " ", " ".join((e.get("text") or "").strip() for e in items)).strip()
+    if not raw:
+        return []
+    pieces = [p.strip() for p in re.split(r"(?<=[。！？!?；;])", raw) if p.strip()]
+    lines, used = [], 0
+    for piece in pieces:
+        if len(lines) >= SNAPSHOT_CONSOLIDATION_MAX_LINES:
+            break
+        room = SNAPSHOT_CONSOLIDATION_MAX_CHARS - used - 2  # 给 "- " 前缀留位置
+        if room <= 0:
+            break
+        lines.append("- " + piece[:room])
+        used += len(piece[:room]) + 2
+    return lines
 
 
 # ---------- 命令行 ----------
