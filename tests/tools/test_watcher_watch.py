@@ -1,6 +1,6 @@
 """陪看模式事件桥（``tools/watchers/watch.py``）单测。
 
-中文：覆盖新架构——本地 VLM 发来的 ``<watch_event>`` XML 原样透传并补 ``<hint>``、
+中文：覆盖新架构——本地 VLM 发来的 ``<watch_event>`` XML 原样透传（不含 ``<hint>``、仅数据节点）、
 旧版/异常纯文本安全包装成合法 XML、超长事件压缩到 spool 上限内、daemon 写 spool 唤醒主会话、
 异常兜底撤思考姿势，以及按需回调 ``fetch_watch_frame`` 拉原图（全部用 httpx.MockTransport
 在内存里伪造，不连真实后端 / VLM）。
@@ -23,7 +23,7 @@ _TOKEN = "watch-test-token-0000"
 _BASE_URL = "http://backend.test"
 _FULL_FRAME_URL = f"{_BASE_URL}/api/watch/frame/{_FRAME_ID}"
 # 精简后的外层 intent：只一句话，不重复画面内容
-_WATCH_INTENT = "watch: 读 raw 中 XML，在桌宠用 tohka_speak 搭话，Telegram 回 [SILENT]"
+_WATCH_INTENT = "watch: 桌宠 tohka_speak 搭话，Telegram 回 [SILENT]"
 
 
 @pytest.fixture(autouse=True)
@@ -99,7 +99,7 @@ def _xml_event(xml: str, *, frame_id: str = _FRAME_ID, trigger: str = "auto",
 
 @pytest.mark.asyncio
 async def test_watch_xml_is_passed_through_with_hint_and_wakes_main_session(tmp_path):
-    """合法 <watch_event> XML 原样透传、补 <hint>，写 spool 唤醒主会话且不撤思考姿势。"""
+    """合法 <watch_event> XML 原样透传、不带 <hint>，写 spool 唤醒主会话且不撤思考姿势。"""
     xml = (
         f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" change="0.42" worth="true">'
         "<desc>屏幕上是游戏 BOSS 战</desc>"
@@ -122,11 +122,10 @@ async def test_watch_xml_is_passed_through_with_hint_and_wakes_main_session(tmp_
     root = ET.fromstring(record["raw"])
     assert root.tag == "watch_event"
     assert root.attrib["frame_id"] == _FRAME_ID and root.attrib["trigger"] == "auto"
-    assert root.findtext("desc") == "屏幕上是游戏 BOSS 战"
+    assert root.findtext("scene") == "屏幕上是游戏 BOSS 战"
     assert root.findtext("cue") == "这 BOSS 血条也太厚了吧"
-    hint = root.findtext("hint") or ""
-    assert f"GET {_FULL_FRAME_URL}" in hint
-    assert "tohka_speak" in hint and "Telegram" in hint and "[SILENT]" in hint
+    assert root.find("hint") is None, "不再输出重复的 <hint> 节点"
+    assert "hint" not in record["raw"] and "tohka_speak" not in record["raw"]
     # 原图地址补全为完整可访问 URL，且不再残留相对路径/占位符
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
     assert "{frame_id}" not in record["raw"]
@@ -157,9 +156,9 @@ async def test_legacy_plain_text_is_wrapped_as_valid_xml(tmp_path):
     assert root.attrib["trigger"] == "quick"
     assert root.attrib["frame_id"] == "frame-legacy01"
     assert root.attrib["legacy"] == "true"
-    assert root.findtext("raw") == text, "原文必须转义后完整保留"
-    hint = root.findtext("hint") or ""
-    assert f"GET {_BASE_URL}/api/watch/frame/frame-legacy01" in hint and "tohka_speak" in hint
+    assert root.find("raw") is None, "旧版 <raw> 归一为 <scene>，不再保留非数据节点"
+    assert root.findtext("scene") == text, "原文必须转义后完整保留"
+    assert root.find("hint") is None
     assert root.findtext("inspect_api") == f"{_BASE_URL}/api/watch/frame/frame-legacy01"
     assert "{frame_id}" not in records[0]["raw"]
     assert adapter.holds == []
@@ -173,8 +172,8 @@ async def test_malformed_or_empty_event_falls_back_safely(tmp_path):
     assert await daemon.handle(_xml_event(bad, text=bad)) == "escalate"
     records, _ = read_events(tmp_path / "events.jsonl", 0)
     root = ET.fromstring(records[0]["raw"])
-    assert root.tag == "watch_event" and root.findtext("raw") == bad
-    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.tag == "watch_event" and root.findtext("scene") == bad
+    assert root.find("hint") is None and root.find("raw") is None
 
     (tmp_path / "empty").mkdir()
     daemon2, _ = _daemon(tmp_path / "empty")
@@ -182,10 +181,10 @@ async def test_malformed_or_empty_event_falls_back_safely(tmp_path):
     records2, _ = read_events(tmp_path / "empty" / "events.jsonl", 0)
     root2 = ET.fromstring(records2[0]["raw"])
     assert root2.tag == "watch_event"
-    assert "上游未提供画面文本" in (root2.findtext("raw") or "")
-    # frame_id 缺失时不写拉图提示，也绝不残留 {frame_id} 占位符
-    hint2 = root2.findtext("hint") or ""
-    assert "tohka_speak" in hint2 and "{frame_id}" not in records2[0]["raw"]
+    assert "上游未提供画面文本" in (root2.findtext("scene") or "")
+    # frame_id 缺失时不写 inspect_api，也绝不残留 {frame_id} 占位符
+    assert "{frame_id}" not in records2[0]["raw"]
+    assert root2.find("hint") is None
     assert root2.find("inspect_api") is None
     assert adapter.holds == []
 
@@ -205,15 +204,15 @@ async def test_oversized_xml_is_compacted_within_spool_limit(tmp_path):
     assert len(raw) <= 1000, "raw 不能被 spool 截断成半截非法 XML"
     root = ET.fromstring(raw)
     assert root.tag == "watch_event" and root.attrib["frame_id"] == _FRAME_ID
-    # 透传的旧版 <desc> 保留标签，超长时截断而不是丢弃画面
-    assert len(root.findtext("desc") or "") == watch.DESC_LIMIT
+    # 旧版 <desc> 归一为 <scene>，超长时截断而不是丢弃画面
+    assert len(root.findtext("scene") or "") == watch.DESC_LIMIT
     assert len(root.findtext("cue") or "") == watch.CUE_LIMIT
-    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.find("hint") is None and root.find("desc") is None
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
 
 
 def test_xml_attribute_fallback_for_desc_and_cue():
-    """XML 的 desc/cue 写在属性上时也能提取，且已有 <hint> 会被更新而不是重复追加。"""
+    """XML 的 desc/cue 写在属性上时也能提取，已有 <hint> 会被彻底剔除。"""
     xml = (f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" desc="属性里的画面" '
            f'cue="属性引子"><hint>旧提示</hint></watch_event>')
     info = watch.normalize_watch_event({"source": "watch", "text": xml, "meta": {}}, base_url=_BASE_URL)
@@ -221,8 +220,8 @@ def test_xml_attribute_fallback_for_desc_and_cue():
     assert info["desc"] == "属性里的画面" and info["cue"] == "属性引子"
     assert info["trigger"] == "quick" and info["frame_id"] == _FRAME_ID
     root = ET.fromstring(info["xml"])
-    hints = [child for child in list(root) if child.tag == "hint"]
-    assert len(hints) == 1 and "tohka_speak" in (hints[0].text or "")
+    assert root.find("hint") is None, "上游 <hint> 必须被剔除"
+    assert root.findtext("scene") == "属性里的画面"
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
 
 
@@ -314,14 +313,14 @@ def test_tohka_payload_with_long_ui_context_keeps_scene():
     assert root.findtext("cue") == "新活动好像要开了"
     assert root.find("ui_context") is None, "超长时优先丢弃大块 ui_context"
     assert root.find("recent_background") is None
-    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.find("hint") is None
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
     report = watch.build_report(_xml_event(xml), base_url=_BASE_URL)
     assert scene in report["raw"] and "context" not in report
 
 
 def test_quick_event_without_cue_and_long_aux_still_has_scene():
-    """复现第 2 次 quick 丢画面：cue 为空且辅助节点超长时，raw 仍须含 <scene> 与 <hint>。"""
+    """复现第 2 次 quick 丢画面：cue 为空且辅助节点超长时，raw 仍须含 <scene> 且不带 <hint>。"""
     xml = (
         f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="1.0">'
         "<scene>当前是代码编辑器</scene>"
@@ -335,12 +334,12 @@ def test_quick_event_without_cue_and_long_aux_still_has_scene():
     assert root.findtext("scene") == "当前是代码编辑器"
     assert root.find("cue") is None
     assert root.find("error") is None
-    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.find("hint") is None
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
 
 
 def test_compact_rebuild_keeps_scene_error_and_inspect_api():
-    """紧凑重建路径：<scene>/<error>/<inspect_api>/<hint> 都在，不会只剩 <hint> 空壳。"""
+    """紧凑重建路径：<scene>/<error>/<inspect_api> 都在，不写 <hint>。"""
     xml = (
         f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="0.8">'
         f"<scene>{'甲' * 5000}</scene><cue>{'乙' * 500}</cue><error>{'丙' * 500}</error>"
@@ -351,7 +350,7 @@ def test_compact_rebuild_keeps_scene_error_and_inspect_api():
     root = ET.fromstring(info["xml"])
     assert root.findtext("scene") and len(root.findtext("scene")) == watch.DESC_LIMIT
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
-    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.find("hint") is None
     assert info["desc"] and len(info["desc"]) == watch.DESC_LIMIT
 
 
@@ -384,11 +383,14 @@ def test_build_report_is_compact_single_line_and_deduplicated():
     raw = report["raw"]
     assert "\n" not in raw and raw.startswith("<watch_event") and raw.endswith("</watch_event>")
     assert raw.count(scene) == 1, "画面描述只出现一次"
-    assert raw.count("<hint>") == 1, "重复的 <hint> 已合并"
+    assert "<hint" not in raw, "重复的 <hint> 节点已彻底移除"
+    assert "tohka_speak" not in raw, "raw 只保留纯数据节点，不含指令文案"
     assert "{frame_id}" not in raw, "占位符必须全部替换"
     root = ET.fromstring(raw)
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
-    assert f"GET {_FULL_FRAME_URL}" in (root.findtext("hint") or "")
+    assert set(child.tag for child in list(root)) <= {
+        "scene", "cue", "inspect_api", "error", "ui_context", "recent_background"
+    }
 
 
 def test_inspect_api_full_url_resolution(monkeypatch):
@@ -400,7 +402,7 @@ def test_inspect_api_full_url_resolution(monkeypatch):
     info = watch.normalize_watch_event(event, base_url="http://100.100.39.39:8000/")
     root = ET.fromstring(info["xml"])
     assert root.findtext("inspect_api") == f"http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}"
-    assert f"GET http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}" in (root.findtext("hint") or "")
+    assert root.find("hint") is None
 
     # 环境变量 TOHKA_SERVER_URL 兜底（末尾斜杠要剥掉）
     monkeypatch.setenv("TOHKA_SERVER_URL", "http://env.test:8000/")

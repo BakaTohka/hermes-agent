@@ -8,6 +8,7 @@ The chain under test is the production one: ``tools/watchers/spool.py`` puts the
 
 import json
 import queue
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import pytest
@@ -33,17 +34,37 @@ def _event(**overrides):
 
 def test_the_wake_is_one_line_with_only_what_the_answer_needs():
     text = format_process_notification(_event(summary="must not appear", live_transcript="/private/x.log"))
-    assert text == '[WATCHER tohka] {"intent": "asks for the weather", "context": "just greeted", "cue": "gaze camera"}'
-    assert "\n" not in text and "ASYNC" not in text and "transcript" not in text and "Dispatched" not in text
-    assert format_watcher_event(_event(cue="", context="")) == '[WATCHER tohka] {"intent": "asks for the weather"}'
+    assert text is not None
+    # tohka 上报输出纯 XML（不再套 JSON 字符串，也不出现 \" 转义）
+    head, body = text.split("\n", 1)
+    assert head == "[WATCHER tohka]" and body.startswith("<tohka_event")
+    assert '\\"' not in text and "ASYNC" not in text and "transcript" not in text and "Dispatched" not in text
+    root = ET.fromstring(body)
+    assert root.attrib == {"intent": "asks for the weather", "context": "just greeted", "cue": "gaze camera"}
+    no_extra = ET.fromstring(format_watcher_event(_event(cue="", context="")).split("\n", 1)[1])
+    assert no_extra.attrib == {"intent": "asks for the weather"}
     assert format_watcher_event({"kind": "qq"}) == "[WATCHER qq] {}"
-    # raw：用户说出口的原文，跟在小模型的转述后面原样送达；空值（没有用户原话的事件）不占位置。
+    # raw：用户说出口的原文，作为 <raw> 子节点原样送达；空值（没有用户原话的事件）不占位置。
     with_raw = format_watcher_event(_event(raw="  明天天气？\n怎么样 "))
-    assert with_raw == ('[WATCHER tohka] {"intent": "asks for the weather", "context": "just greeted", "cue": "gaze camera", '
-                        '"raw": "明天天气？\\n怎么样"}')
-    assert "\n" not in with_raw, "a wake stays one line whatever the listener's line contains"
+    root = ET.fromstring(with_raw.split("\n", 1)[1])
+    assert root.findtext("raw") == "明天天气？\n怎么样"
     assert '"raw"' not in format_watcher_event(_event(raw="   "))
     assert _format_gateway_process_notification(_event()) == text
+
+
+def test_watch_event_is_rendered_as_pure_xml_without_json_escaping():
+    """陪看事件（raw 为 <watch_event> XML）注入会话时是纯 XML：intent 作根属性，无 JSON/引号转义。"""
+    raw = ('<watch_event trigger="auto" frame_id="f1"><scene>游戏画面</scene>'
+           '<inspect_api>http://b/api/watch/frame/f1</inspect_api></watch_event>')
+    event = _event(intent="watch: 桌宠 tohka_speak 搭话，Telegram 回 [SILENT]", context="", cue="", raw=raw)
+    text = format_watcher_event(event)
+    assert text.startswith("[WATCHER tohka]\n<watch_event ")
+    assert '\\"' not in text and "{" not in text and "}" not in text
+    root = ET.fromstring(text.split("\n", 1)[1])
+    assert root.tag == "watch_event" and root.attrib["trigger"] == "auto"
+    assert root.attrib["intent"] == "watch: 桌宠 tohka_speak 搭话，Telegram 回 [SILENT]"
+    assert root.findtext("scene") == "游戏画面"
+    assert root.findtext("inspect_api") == "http://b/api/watch/frame/f1"
 
 
 def test_the_gateway_drain_keeps_a_watcher_event_and_leaves_delegations_to_their_own_watcher():
@@ -119,8 +140,12 @@ async def _wake_chain(monkeypatch, tmp_path, mode):
     wake = adapter.handle_message.await_args.args[0]
     assert wake.internal is True and wake.source.platform is Platform.TELEGRAM and wake.source.chat_id == "123"
     first_line = wake.text.splitlines()[0]
-    assert first_line == '[WATCHER tohka] {"intent": "then asks for tomorrow", "context": "asking about the weather", "raw": "明天天气怎么样，会不会下雨？"}'
-    assert json.loads(first_line.split("] ", 1)[1])["raw"] == said, "the main session gets the line itself, not a paraphrase"
+    assert first_line == "[WATCHER tohka]"
+    body = wake.text.split("\n", 1)[1]
+    root = ET.fromstring(body[:body.index("</tohka_event>") + len("</tohka_event>")])
+    assert root.tag == "tohka_event" and root.attrib == {
+        "intent": "then asks for tomorrow", "context": "asking about the weather"}
+    assert root.findtext("raw") == said, "the main session gets the line itself, not a paraphrase"
     assert "ASYNC DELEGATION" not in wake.text and completion_queue.empty()
 
 

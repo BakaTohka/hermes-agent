@@ -5,6 +5,7 @@ gateway and TUI inject into the agent conversation."""
 
 import json
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from contextlib import suppress
 
@@ -377,6 +378,41 @@ def format_heartbeat_event(evt: dict) -> str:
     return "[HEARTBEAT] " + json.dumps(payload, ensure_ascii=False)
 
 
+def _format_tohka_event(evt: dict) -> str:
+    """tohka 频道上报的纯 XML 文本：``[WATCHER tohka]`` 换行后直接跟 XML，不套外层 JSON。
+
+    中文：watch 事件的 ``raw`` 本身就是规范 ``<watch_event>`` XML，这里只把 ``intent`` 作为
+    根节点属性补上（避免与 JSON 转义混在一起）；语音等其它 tohka 上报包成 ``<tohka_event>``：
+    intent/context/cue 放属性，recent 每条一个子节点，raw 放 ``<raw>`` 子节点文本。
+    这样注入会话的文本是干净可读的纯 XML，不再满屏 ``\"``。
+    """
+    intent = str(evt.get("intent") or "").strip()
+    raw = str(evt.get("raw") or "").strip()
+    if raw.startswith("<watch_event") and raw.endswith("</watch_event>"):
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            root = None
+        if root is not None:
+            if intent:
+                root.set("intent", intent)
+            return "[WATCHER tohka]\n" + ET.tostring(root, encoding="unicode")
+    root = ET.Element("tohka_event")
+    if intent:
+        root.set("intent", intent)
+    for key in ("context", "cue"):
+        value = str(evt.get(key) or "").strip()
+        if value:
+            root.set(key, value)
+    recent = evt.get("recent")
+    if isinstance(recent, list):
+        for item in (str(i).strip() for i in recent if str(i or "").strip()):
+            ET.SubElement(root, "recent").text = item
+    if raw:
+        ET.SubElement(root, "raw").text = raw
+    return "[WATCHER tohka]\n" + ET.tostring(root, encoding="unicode")
+
+
 def format_watcher_event(evt: dict) -> str:
     """One line for a watcher daemon's report (``tools/watchers``): the channel and what the main
     session needs to answer it. ``raw`` is what the listener said, word for word, next to the
@@ -384,11 +420,14 @@ def format_watcher_event(evt: dict) -> str:
     transcript path: the daemon that wrote it is still listening, there is nothing to resume or
     re-dispatch.
 
-    中文：普通 watcher 事件仍输出 ``[WATCHER <kind>] {...}``；kind 为 heartbeat 时改用
-    ``[HEARTBEAT] {...}``，复用同一条 spool 投递链路但给主会话明确的时间唤醒标记。
+    中文：kind 为 heartbeat 时输出 ``[HEARTBEAT] {...}``；tohka 频道输出纯 XML（见
+    ``_format_tohka_event``），不再套 JSON 字符串；其它 watcher（如 qq）仍输出
+    ``[WATCHER <kind>] {...}`` 单行 JSON。
     """
     if evt.get("kind") == "heartbeat":
         return format_heartbeat_event(evt)
+    if evt.get("kind") == "tohka":
+        return _format_tohka_event(evt)
     payload: dict[str, Any] = {key: str(evt.get(key)).strip() for key in ("intent", "context", "cue", "raw")
                                if str(evt.get(key) or "").strip()}
     # 中文：QQ 上报的 recent 数组（最近 5 条原文）原样放进 JSON；空列表不占位置。
