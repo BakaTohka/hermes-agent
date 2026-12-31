@@ -183,6 +183,7 @@ async def test_oversized_xml_is_compacted_within_spool_limit(tmp_path):
     assert len(raw) <= 1000, "raw 不能被 spool 截断成半截非法 XML"
     root = ET.fromstring(raw)
     assert root.tag == "watch_event" and root.attrib["frame_id"] == _FRAME_ID
+    # 透传的旧版 <desc> 保留标签，超长时截断而不是丢弃画面
     assert len(root.findtext("desc") or "") == watch.DESC_LIMIT
     assert len(root.findtext("cue") or "") == watch.CUE_LIMIT
     assert "tohka_speak" in (root.findtext("hint") or "")
@@ -245,3 +246,93 @@ async def test_daemon_watch_failure_clears_thinking_pose(tmp_path, monkeypatch):
     assert daemon.counters["failed"] == 1 and daemon.counters["escalate"] == 0
     assert daemon.last_error == "RuntimeError"
     assert not (tmp_path / "events.jsonl").exists()
+
+
+def test_scene_tag_is_recognized_and_not_lost_in_context():
+    """Tohka 用 <scene> 写画面：必须被识别进 desc/context，透传后原样保留 <scene>。"""
+    xml = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" worth="true" change="0.5">'
+           "<scene>屏幕上是游戏 BOSS 战</scene><cue>这 BOSS 血条也太厚了吧</cue>"
+           f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api></watch_event>")
+    event = _xml_event(xml)
+    info = watch.normalize_watch_event(event)
+    assert info["passthrough"] is True
+    assert info["desc"] == "屏幕上是游戏 BOSS 战"
+    assert info["cue"] == "这 BOSS 血条也太厚了吧"
+    root = ET.fromstring(info["xml"])
+    assert root.findtext("scene") == "屏幕上是游戏 BOSS 战"
+    report = watch.build_report(event)
+    assert "画面：屏幕上是游戏 BOSS 战" in report["context"]
+    assert "引子：这 BOSS 血条也太厚了吧" in report["context"]
+    assert "画面：；" not in report["context"]
+
+
+def test_tohka_payload_with_long_ui_context_keeps_scene():
+    """真实 Tohka 载荷：带大段 <ui_context>/<recent_background> 超长时先丢辅助节点，画面绝不丢。"""
+    scene = "浏览器正在看明日方舟新活动公告"
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" worth="true" change="0.42" '
+        f'captured_at="2026-12-31T12:00:00+08:00">'
+        f"<scene>{scene}</scene>"
+        "<cue>新活动好像要开了</cue>"
+        f"<recent_background>[12:00:00] [静默] 桌面静止</recent_background>"
+        f"<ui_context>{'无障碍文本' * 400}</ui_context>"
+        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>"
+        "</watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml))
+    assert info["passthrough"] is True
+    assert len(info["xml"]) <= 1000, "raw 不能被 spool 截断成非法 XML"
+    root = ET.fromstring(info["xml"])
+    assert root.findtext("scene") == scene, "<scene> 必须完整保留"
+    assert root.findtext("cue") == "新活动好像要开了"
+    assert root.find("ui_context") is None, "超长时优先丢弃大块 ui_context"
+    assert root.find("recent_background") is None
+    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert f"/api/watch/frame/{_FRAME_ID}" == root.findtext("inspect_api")
+    report = watch.build_report(_xml_event(xml))
+    assert scene in report["context"]
+
+
+def test_quick_event_without_cue_and_long_aux_still_has_scene():
+    """复现第 2 次 quick 丢画面：cue 为空且辅助节点超长时，raw 仍须含 <scene> 与 <hint>。"""
+    xml = (
+        f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="1.0">'
+        "<scene>当前是代码编辑器</scene>"
+        f"<ui_context>{'界面文字' * 300}</ui_context>"
+        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>"
+        "</watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml, trigger="quick"))
+    root = ET.fromstring(info["xml"])
+    assert root.attrib["trigger"] == "quick"
+    assert root.findtext("scene") == "当前是代码编辑器"
+    assert root.find("cue") is None
+    assert root.find("error") is None
+    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert root.findtext("inspect_api") == f"/api/watch/frame/{_FRAME_ID}"
+
+
+def test_compact_rebuild_keeps_scene_error_and_inspect_api():
+    """紧凑重建路径：<scene>/<error>/<inspect_api>/<hint> 都在，不会只剩 <hint> 空壳。"""
+    xml = (
+        f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="0.8">'
+        f"<scene>{'甲' * 5000}</scene><cue>{'乙' * 500}</cue><error>{'丙' * 500}</error>"
+        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api></watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml, trigger="quick"))
+    assert len(info["xml"]) <= watch.MAX_EVENT_CHARS
+    root = ET.fromstring(info["xml"])
+    assert root.findtext("scene") and len(root.findtext("scene")) == watch.DESC_LIMIT
+    assert root.findtext("inspect_api") == f"/api/watch/frame/{_FRAME_ID}"
+    assert "tohka_speak" in (root.findtext("hint") or "")
+    assert info["desc"] and len(info["desc"]) == watch.DESC_LIMIT
+
+
+def test_scene_in_attribute_only_is_materialized_as_scene_child():
+    """画面只写在属性里且事件超长时，仍会补出 <scene> 子节点，主会话能读到画面。"""
+    xml = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" scene="属性里的画面">'
+           f"<ui_context>{'x' * 1500}</ui_context></watch_event>")
+    info = watch.normalize_watch_event(_xml_event(xml))
+    root = ET.fromstring(info["xml"])
+    assert root.findtext("scene") == "属性里的画面"
+    assert info["desc"] == "属性里的画面"

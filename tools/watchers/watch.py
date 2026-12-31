@@ -37,8 +37,11 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 # 上报 XML 总长上限：spool 的 raw 字段上限为 1000，留出余量避免被截断成非法 XML。
 MAX_EVENT_CHARS = 900
 # 从 XML / 旧版文本中提取的字段长度上限。
+# 上游 Tohka 的 XML 用 <scene>/<cue>/<error> 标签；同时兼容旧版 <desc>/<description>/<summary>。
 DESC_LIMIT = 200
 CUE_LIMIT = 80
+ERROR_LIMIT = 200
+RAW_TEXT_LIMIT = 300
 LEGACY_TEXT_LIMIT = 600
 # 匹配上游事件文本里完整的一段 <watch_event ...>...</watch_event>（可能夹在提示语之间）。
 _EVENT_BLOCK_RE = re.compile(r"<watch_event\b[^>]*>.*?</watch_event>", re.DOTALL | re.IGNORECASE)
@@ -136,13 +139,21 @@ def _child_text(root: ET.Element, names: tuple[str, ...]) -> str:
 
 
 def _build_compact_xml(frame_id: str, trigger: str, change: str, desc: str, cue: str,
-                       degraded: bool) -> str:
+                       error: str, raw_text: str, degraded: bool,
+                       base_attrs: Mapping[str, str] | None = None) -> str:
     """用已知字段重建一份紧凑且合法的 ``<watch_event>``（用于旧版文本或超长事件）。
 
-    中文：所有文本都经 ElementTree 转义写入，保证结果一定可解析；字段已按上限截断，
-    因此总长稳定低于 MAX_EVENT_CHARS。
+    中文：所有文本都经 ElementTree 转义写入，保证结果一定可解析；``<scene>`` 是画面主字段，
+    任何情况下都优先保留（超长时截断而不是删除），其次保留 ``<cue>``、``<error>``、
+    ``<inspect_api>`` 与 ``<hint>``，确保主会话不会拿到只剩 ``<hint>`` 的空壳事件。
     """
-    attrs = {"trigger": trigger or "auto"}
+    # 复制上游属性（worth / captured_at 等），但用提取出的规范值覆盖关键字段
+    attrs: dict[str, str] = {}
+    for key, value in (base_attrs or {}).items():
+        text = str(value or "").strip()
+        if text and str(key).lower() not in ("legacy", "trigger", "frame_id", "change"):
+            attrs[str(key)] = text
+    attrs["trigger"] = trigger or "auto"
     if frame_id:
         attrs["frame_id"] = frame_id
     if change:
@@ -151,11 +162,89 @@ def _build_compact_xml(frame_id: str, trigger: str, change: str, desc: str, cue:
         attrs["legacy"] = "true"
     root = ET.Element("watch_event", attrs)
     if desc:
-        ET.SubElement(root, "desc").text = desc
+        ET.SubElement(root, "scene").text = desc
     if cue:
         ET.SubElement(root, "cue").text = cue
+    if raw_text:
+        ET.SubElement(root, "raw").text = raw_text
+    if error:
+        ET.SubElement(root, "error").text = error
+    ET.SubElement(root, "inspect_api").text = f"/api/watch/frame/{frame_id}" if frame_id else "/api/watch/frame/{frame_id}"
     ET.SubElement(root, "hint").text = _hint_text(frame_id)
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+    # 极端情况仍超长：先丢 raw/error，再按剩余预算截断 scene，scene 永不为空
+    for tag in ("raw", "error"):
+        for child in list(root):
+            if _local_tag(child.tag) == tag:
+                root.remove(child)
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+    scene_el = next((c for c in list(root) if _local_tag(c.tag) == "scene"), None)
+    if scene_el is not None:
+        overflow = len(xml) - MAX_EVENT_CHARS
+        keep = max(1, len(scene_el.text or "") - overflow)
+        scene_el.text = (scene_el.text or "")[:keep].rstrip() or "…"
     return ET.tostring(root, encoding="unicode")
+
+
+# 压缩时优先丢弃的“大块辅助节点”：无障碍文本与近期背景很长，但不是画面本体
+_AUX_TAGS = ("ui_context", "recent_background")
+# 文本节点截断上限（按本地标签名小写匹配）
+_TEXT_LIMITS = {
+    "scene": DESC_LIMIT, "desc": DESC_LIMIT, "description": DESC_LIMIT, "summary": DESC_LIMIT,
+    "cue": CUE_LIMIT, "comment": CUE_LIMIT, "line": CUE_LIMIT,
+    "error": ERROR_LIMIT, "raw": RAW_TEXT_LIMIT,
+}
+
+
+def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str, change: str,
+                   desc: str, cue: str, error: str, raw_text: str,
+                   degraded: bool) -> str:
+    """把已解析/构造的 ``<watch_event>`` 压进 MAX_EVENT_CHARS，且绝不无声丢掉 ``<scene>``。
+
+    中文：按优先级逐级裁剪，避免旧实现“直接重建只带 desc/cue 的紧凑 XML”把
+    ``<scene>``/``<error>``/``<inspect_api>`` 全部丢掉：
+    1. 先删大块辅助节点 ``<ui_context>``、``<recent_background>``；
+    2. 再按上限截断各文本节点（scene/cue/error/raw）；
+    3. 若上游只有属性/无场景子节点但提取到了画面文本，补一个 ``<scene>`` 兜底；
+    4. 仍超长才用紧凑结构重建（保留 scene/cue/error/inspect_api/hint）。
+    """
+    # 0) 上游把画面只放在属性里（没有 scene/desc 子节点）时先补 <scene>，
+    #    保证无论后续是否触发裁剪，主会话始终能读到画面
+    has_scene_node = any(
+        _local_tag(child.tag) in ("scene", "desc", "description", "summary")
+        for child in list(root)
+    )
+    if not has_scene_node and desc:
+        ET.SubElement(root, "scene").text = desc
+
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+
+    # 1) 丢弃辅助大节点，保留画面/引子/错误等核心信息
+    for child in list(root):
+        if _local_tag(child.tag) in _AUX_TAGS:
+            root.remove(child)
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+
+    # 2) 截断文本节点，避免单个超长 scene/raw 撑爆上限
+    for child in list(root):
+        name = _local_tag(child.tag)
+        if name in _TEXT_LIMITS:
+            child.text = _clean_text("".join(child.itertext()), _TEXT_LIMITS[name])
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+
+    # 4) 仍超长：紧凑重建（scene 优先保留）
+    return _build_compact_xml(frame_id, trigger, change, desc, cue, error, raw_text,
+                              degraded=degraded, base_attrs=dict(root.attrib))
 
 
 def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -163,17 +252,17 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
 
     中文：返回值字段：
     - ``xml``：最终上报的 XML 字符串（已含 ``<hint>``，长度受 MAX_EVENT_CHARS 约束）；
-    - ``frame_id`` / ``trigger`` / ``desc`` / ``cue``：供上报记录与近期背景历史使用；
+    - ``frame_id`` / ``trigger`` / ``desc`` / ``cue`` / ``error``：供上报记录与近期背景历史使用；
     - ``passthrough``：上游文本本身就是合法 ``<watch_event>`` XML 时为 True；
     - ``degraded``：走了旧版文本 / 异常兜底包装时为 True。
 
     流程：
-    1. 从事件文本中截出 ``<watch_event ...>...</watch_event>`` 并解析；解析成功则原样保留其
+    1. 从事件文本中截出 ``<watch_event ...>...</watch_event>`` 并解析；解析成功则保留其
        属性和子节点（透传），并补/更新一个标准 ``<hint>``；
     2. 解析失败（旧版纯文本、XML 未闭合、根节点不对等）则把文本安全转义后包进
        ``<watch_event><raw>...</raw><hint>...</hint></watch_event>``；
-    3. 结果超过 MAX_EVENT_CHARS 时只保留截断后的 desc/cue 重建紧凑 XML，避免被 spool 截断成
-       半截非法 XML。
+    3. 结果超过 MAX_EVENT_CHARS 时按优先级裁剪（先删辅助节点、再截断文本、最后紧凑重建），
+       ``<scene>`` 画面始终保留，避免被 spool 截断成半截非法 XML 或无声丢失。
     """
     raw_meta = event.get("meta")
     meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
@@ -192,6 +281,8 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
     root = _parse_xml(block.group(0)) if block else None
     passthrough = root is not None
     degraded = False
+    error = ""
+    raw_text = ""
 
     if root is None:
         # 旧版或异常事件：安全包装成合法 XML，原文放进 <raw>，不丢信息也不破坏结构。
@@ -199,6 +290,7 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
         legacy_text = _clean_text(text, LEGACY_TEXT_LIMIT) or "（上游未提供画面文本）"
         desc = _clean_text(text, DESC_LIMIT)
         cue = ""
+        raw_text = legacy_text
         attrs = {"trigger": trigger or "auto", "legacy": "true"}
         if frame_id:
             attrs["frame_id"] = frame_id
@@ -207,16 +299,22 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
         root = ET.Element("watch_event", attrs)
         ET.SubElement(root, "raw").text = legacy_text
         ET.SubElement(root, "hint").text = _hint_text(frame_id)
-        xml = ET.tostring(root, encoding="unicode")
     else:
         # 上游已给出结构化 XML：属性/子节点缺省时用 meta 与文本兜底补齐提取字段。
         frame_id = frame_id or _attr(root, "frame_id", "frameId", "id")
         trigger = _attr(root, "trigger") or trigger
         change = _attr(root, "change") or change
-        desc = _clean_text(_child_text(root, ("desc", "description", "summary"))
-                           or _attr(root, "desc", "description"), DESC_LIMIT)
+        # 关键：Tohka 后端用 <scene> 写画面描述，必须和旧版 desc/description/summary 一样识别，
+        # 否则 context 会出现“画面：”空白，超长重建时还会把画面整段丢掉。
+        desc = _clean_text(
+            _child_text(root, ("scene", "desc", "description", "summary"))
+            or _attr(root, "scene", "desc", "description"),
+            DESC_LIMIT,
+        )
         cue = _clean_text(_child_text(root, ("cue", "comment", "line")) or _attr(root, "cue"),
                           CUE_LIMIT)
+        error = _clean_text(_child_text(root, ("error",)) or _attr(root, "error"), ERROR_LIMIT)
+        raw_text = _clean_text(_child_text(root, ("raw",)), RAW_TEXT_LIMIT)
         hint = None
         for child in list(root):
             if _local_tag(child.tag) == "hint":
@@ -225,16 +323,13 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
         if hint is None:
             hint = ET.SubElement(root, "hint")
         hint.text = _hint_text(frame_id)
-        xml = ET.tostring(root, encoding="unicode")
 
-    if len(xml) > MAX_EVENT_CHARS:
-        # 超长时只保留截断后的 desc/cue 重建，保证 XML 完整可解析且不超 spool 上限。
-        xml = _build_compact_xml(frame_id, trigger, change,
-                                 _clean_text(desc, DESC_LIMIT), _clean_text(cue, CUE_LIMIT),
-                                 degraded=degraded)
+    xml = _fit_event_xml(root, frame_id=frame_id, trigger=trigger, change=change,
+                         desc=desc, cue=cue, error=error, raw_text=raw_text, degraded=degraded)
 
     return {"xml": xml, "frame_id": frame_id, "trigger": trigger or "auto",
-            "desc": desc, "cue": cue, "passthrough": passthrough, "degraded": degraded}
+            "desc": desc, "cue": cue, "error": error,
+            "passthrough": passthrough, "degraded": degraded}
 
 
 def build_report(event: Mapping[str, Any]) -> dict[str, str]:
