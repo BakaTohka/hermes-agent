@@ -3,7 +3,9 @@
 【中文说明】
 职责：收到 OneBot 消息里的 ``image`` 段（带 ``data.url``）时，把图片 URL 交给 OpenAI 兼容的
 ``chat/completions`` 视觉小模型，用一句话（不超过 40 字）描述图片内容 / 图中文字 / 梗，再把
-``[图片]`` 占位符替换成 ``[图片: 描述]``。
+``[图片]`` 占位符替换成 ``[图片: 描述]``。除 HTTP(S) URL 外，也支持 ``data:image/jpeg;base64,...``
+形式的 data URL 与纯 base64 图片文本（如陪看模式的内存帧），统一在请求里以 data URL 内嵌，
+原有 HTTP URL 行为不变。
 - 独立性：每次请求只带固定 system + 当前这一张图片（``image_url`` 多模态格式），不带任何聊天历史，
   省 token 且不污染主会话的多模态上下文。
 - 开关与模型：``QQ_VISION_ENABLED`` 默认开启（显式写 0/false/no/off 才关闭）；端点 / key / 模型
@@ -22,6 +24,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import inspect
 import json
@@ -52,6 +56,9 @@ CACHE_SIZE = 500
 CACHE_FILENAME = "vision_cache.json"
 # 32 位十六进制 MD5（OneBot 图片 file 去掉扩展名后的常见形式）。
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+# 视觉输入识别：data:image/*;base64,... 前缀，以及纯 base64 文本（允许换行/空白）。
+_DATA_URL_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64,(.*)$", re.IGNORECASE | re.DOTALL)
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 
 log = logging.getLogger(__name__)
 
@@ -80,14 +87,78 @@ class VisionError(Exception):
 
 
 def _safe_cache_key(cache_key: Any) -> str:
-    """日志用缓存 key：fu:/md5: 原样保留；URL 或其它形式只记不可逆短哈希，避免泄露地址。"""
+    """日志用缓存 key：fu:/md5:/b64: 原样保留；URL 或其它形式只记不可逆短哈希，避免泄露地址。"""
     key = str(cache_key or "").strip()
     if not key:
         return "-"
-    if key.startswith(("fu:", "md5:")):
+    if key.startswith(("fu:", "md5:", "b64:")):
         return key[:80]
     prefix = "url#" if "://" in key else "key#"
     return prefix + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _guess_image_mime(data: bytes) -> str:
+    """按文件头猜图片 MIME（JPEG/PNG/GIF/WebP）；认不出时默认 image/jpeg。"""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _base64_cache_key(url: str) -> str:
+    """base64 图片的稳定缓存 key：只记内容哈希，绝不把整段 base64 当 key 存进缓存。"""
+    return "b64:" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+
+
+def normalize_image_url(value: Any) -> str | None:
+    """把图片输入归一成可发给视觉模型的地址：HTTP(S) 原样返回；data URL / 原始 base64 转 data URL。
+
+    中文：支持 ``data:image/jpeg;base64,...``（png/webp 等 image/* 亦可）与纯 base64 文本
+    （允许换行/空白）。base64 必须能解码且非空，否则返回 None；未知 scheme 或空串同样返回 None。
+    原有 HTTP(S) URL 不做任何改写，保持兼容。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.startswith(("http://", "https://")):
+        return text
+    match = _DATA_URL_RE.fullmatch(text)
+    if match:
+        mime = match.group(1).lower()
+        body = "".join(match.group(2).split())
+        if not body:
+            return None
+        try:
+            raw = base64.b64decode(body, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        if not raw:
+            return None
+        return f"data:{mime};base64,{body}"
+    if text[:5].lower() == "data:":
+        return None
+    body = "".join(text.split())
+    if len(body) < 8 or not _BASE64_RE.fullmatch(body):
+        return None
+    try:
+        raw = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw:
+        return None
+    return f"data:{_guess_image_mime(raw)};base64,{body}"
+
+
+def image_bytes_to_data_url(data: bytes, mime: str = "image/jpeg") -> str:
+    """把内存里的图片字节编码成 data URL（陪看模式等直接把帧内嵌进视觉请求，不落盘、不打印）。"""
+    raw = bytes(data or b"")
+    kind = str(mime or "image/jpeg").strip().lower() or "image/jpeg"
+    return f"data:{kind};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def clean_description(text: Any, limit: int = DESCRIPTION_LIMIT) -> str:
@@ -118,6 +189,11 @@ def image_cache_key(url: Any = "", file: Any = "", file_unique: Any = "") -> str
             return f"md5:{stem.lower()}"
     raw_url = str(url or "").strip()
     if raw_url:
+        # data URL 与纯 base64 文本只按内容哈希做缓存 key，避免把超长图片文本当 key。
+        if raw_url[:5].lower() == "data:":
+            return _base64_cache_key(raw_url)
+        if "://" not in raw_url and _BASE64_RE.fullmatch("".join(raw_url.split())):
+            return _base64_cache_key(raw_url)
         parts = urlsplit(raw_url)
         if parts.scheme and parts.netloc:
             return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
@@ -296,14 +372,19 @@ class VisionClient:
     def describe(self, image_url: str, cache_key: str | None = None) -> str | None:
         """看一张图并返回不超过 40 字的简短中文描述；任何失败返回 None（调用方回退 ``[图片]``）。
 
-        中文：只接受 http/https 地址；``cache_key`` 为空时按 ``image_cache_key`` 从 URL 推导；
+        中文：接受 http/https 地址、``data:image/*;base64,...`` 或纯 base64 图片文本（后两者归一成
+        data URL 内嵌请求）；``cache_key`` 为空时按输入推导（base64 用内容哈希，URL 用去 query 地址）；
         命中 LRU 缓存（含启动时加载的 JSON 缓存）直接返回、不花 token；只缓存成功结果并原子
         落盘，失败下次仍可重试；不抛异常，绝不阻塞消息主流程。
         """
-        url = str(image_url or "").strip()
-        if not url or urlsplit(url).scheme not in ("http", "https"):
+        raw = str(image_url or "").strip()
+        url = normalize_image_url(raw)
+        if not url:
             return None
-        key = str(cache_key or "").strip() or image_cache_key(url=url) or url
+        if url.startswith("data:"):
+            key = str(cache_key or "").strip() or _base64_cache_key(url)
+        else:
+            key = str(cache_key or "").strip() or image_cache_key(url=url) or url
         cached = self._cache_get(key)
         if cached is not None:
             return cached

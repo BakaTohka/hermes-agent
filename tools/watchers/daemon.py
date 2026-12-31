@@ -209,11 +209,12 @@ class WatcherDaemon:
                  decide: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
                  heartbeat_s: float = HEARTBEAT_S, sleep: Callable[[float], Any] = asyncio.sleep,
                  clock: Callable[[], float] = time.time, mono: Callable[[], float] = time.monotonic) -> None:
-        # reflex / spool / qq 延迟导入，避免模块加载期的循环依赖；decide、sleep、clock、mono 均可注入，便于测试替换。
-        from tools.watchers import qq, reflex, spool
+        # reflex / spool / qq / watch 延迟导入，避免模块加载期的循环依赖；decide、sleep、clock、mono 均可注入，便于测试替换。
+        from tools.watchers import qq, reflex, spool, watch
         self._spool = spool
         self._reflex = reflex
         self._qq = qq
+        self._watch_module = watch
         self.kind = kind
         self.directory = Path(directory)
         self.adapter = adapter
@@ -222,6 +223,8 @@ class WatcherDaemon:
         self._sleep = sleep
         self._clock = clock
         self._mono = mono
+        # 陪看模式哨兵：自动搭话冷却与画面背景只在内存，冷却时钟复用 daemon 的单调时钟。
+        self._watch = watch.WatchSentinel(clock=mono)
         self._stopping = asyncio.Event()
         # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_private:7": [...]}（QQ 群改用下面的 _messages）。
         self._history: dict[str, list[dict[str, Any]]] = {}
@@ -675,6 +678,57 @@ class WatcherDaemon:
             timeout = min(timeout, max(0.0, earliest - self._mono()))
         return timeout
 
+    async def _handle_watch(self, event: dict[str, Any], started: float) -> str:
+        """处理陪看模式（``source="watch"``）事件：拉帧、看图、按冷却决定唤醒或静默。
+
+        中文：取帧与视觉请求是同步网络调用，放到工作线程里执行，避免阻塞事件循环。
+        - ``escalate``：把画面描述与引子写进 spool 唤醒主会话（提示桌宠说完后只回 ``[SILENT]``）；
+        - ``ignore``（平淡、冷却中或 auto 降级）：调用 ``adapter.hold(False)`` 撤掉桌宠思考姿势，
+          只把画面描述写进该会话的近期背景历史，供后续对话参考；
+        - 任何异常只计 failed 并记异常类型名，同时尽量撤掉思考姿势，绝不抛出。
+        """
+        watch = self._watch_module
+        source = watch.WATCH_SOURCE
+        try:
+            # 复用 Tohka 适配器的后端地址与 Bearer token；适配器没有时退回环境变量。
+            server_url = str(getattr(self.adapter, "server_url", "") or os.environ.get("TOHKA_SERVER_URL", "")).strip()
+            token = str(getattr(self.adapter, "_token", "") or getattr(self.adapter, "token", "")
+                        or os.environ.get("TOHKA_MCP_TOKEN", "")).strip()
+            result = await asyncio.to_thread(self._watch.process, event,
+                                             server_url=server_url, token=token)
+            desc = str(result.get("desc") or "")
+            if result.get("action") == "escalate":
+                self._spool.append_event(self.directory, watch.build_report(result))
+                self.counters["escalate"] += 1
+                outcome = "escalate"
+            else:
+                hold = getattr(self.adapter, "hold", None)
+                if callable(hold):
+                    await hold(False)  # 静默/忽略时务必撤掉后端在交出事件时打开的思考姿势
+                self.counters["ignored"] += 1
+                outcome = "ignored"
+            # 背景上下文：最近一帧的画面描述留在 tohka 会话历史里，后续对话的反射层能看到。
+            self._history_push("tohka", {"source": source, "text": f"[陪看] {desc}"[:200],
+                                         "zh": str(result.get("reason") or outcome), "time": ""})
+            self.last_error = None
+        except Exception as exc:
+            self.counters["failed"] += 1
+            self.last_error = type(exc).__name__
+            outcome = "failed"
+            hold = getattr(self.adapter, "hold", None)
+            if callable(hold):
+                try:
+                    await hold(False)
+                except Exception:
+                    pass
+        self.handled.append({"source": source, "outcome": outcome})
+        del self.handled[:-50]
+        # 脱敏日志：只有来源、结果、耗时与计数，不含帧内容或描述文本。
+        _log(f"event source={source} outcome={outcome} in {self._mono() - started:.2f}s "
+             + " ".join(f"{name}={count}" for name, count in self.counters.items())
+             + (f" error={self.last_error}" if outcome == "failed" else ""))
+        return outcome
+
     async def handle(self, event: dict[str, Any]) -> str:
         """Route one event. ``"reflex"``, ``"escalate"``, ``"ignored"``, ``"pending"``, ``"self"`` or ``"failed"``:
         never raises.
@@ -701,6 +755,9 @@ class WatcherDaemon:
         is_group = self._is_group_key(key)  # QQ 群会话走多轮 messages 续接，其它频道保持旧历史
         raw_meta = event.get("meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        if source == self._watch_module.WATCH_SOURCE:
+            # 陪看模式：拉帧 -> 视觉哨兵判定 -> 值得/quick 唤醒主会话，否则撤思考姿势并只记背景。
+            return await self._handle_watch(event, started)
         if source == self._qq.SELF_SOURCE:
             # 十香自己发的消息（回显）：只进该会话的历史，不判定、不上报、不在频道应答。
             # 群里还有攒着的消息时先冲刷，保证时间顺序：群友的话在前、十香的话在后。
