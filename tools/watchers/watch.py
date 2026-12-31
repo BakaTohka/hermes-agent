@@ -158,31 +158,17 @@ def _child_text(root: ET.Element, names: tuple[str, ...]) -> str:
     return ""
 
 
-def _build_compact_xml(frame_id: str, trigger: str, change: str, desc: str, cue: str,
-                       error: str, raw_text: str, degraded: bool,
-                       base_attrs: Mapping[str, str] | None = None,
+def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
+                       error: str, raw_text: str,
                        base_url: str = "") -> str:
     """用已知字段重建一份紧凑且合法的 ``<watch_event>``（用于旧版文本或超长事件）。
 
     中文：所有文本都经 ElementTree 转义写入，保证结果一定可解析；``<scene>`` 是画面主字段，
     任何情况下都优先保留（超长时截断而不是删除），其次保留 ``<cue>``、``<error>`` 与
     ``<inspect_api>``。不再写 ``<hint>``（与 intent / inspect_api 重复，主会话已知道操作方式）。
-    ``<inspect_api>`` 用 ``_frame_url`` 生成完整 URL（无 frame_id 时不写该节点）。
+    根节点属性只保留 ``trigger``（frame_id 已在完整 ``<inspect_api>`` URL 中，不再重复输出）。
     """
-    # 复制上游属性（worth / captured_at 等），但用提取出的规范值覆盖关键字段
-    attrs: dict[str, str] = {}
-    for key, value in (base_attrs or {}).items():
-        text = str(value or "").strip()
-        if text and str(key).lower() not in ("legacy", "trigger", "frame_id", "change"):
-            attrs[str(key)] = text
-    attrs["trigger"] = trigger or "auto"
-    if frame_id:
-        attrs["frame_id"] = frame_id
-    if change:
-        attrs["change"] = change
-    if degraded:
-        attrs["legacy"] = "true"
-    root = ET.Element("watch_event", attrs)
+    root = ET.Element("watch_event", {"trigger": trigger or "auto"})
     if desc:
         ET.SubElement(root, "scene").text = desc
     if cue:
@@ -230,15 +216,18 @@ _TEXT_LIMITS = {
 }
 
 
-def _compact_xml(root: ET.Element) -> None:
+def _compact_xml(root: ET.Element, trigger: str) -> None:
     """原地压缩 XML 树：清空白、剔除 ``<hint>`` 等非数据节点、旧标签别名归一为规范名。
 
     中文：上游 XML 常带多行缩进与重复 ``<hint>``，既占 token 又重复 intent / inspect_api；
     这里统一清成单行紧凑结构，只保留 ``_DATA_TAGS`` 白名单内的数据节点。旧版 ``<desc>`` /
     ``<summary>`` 归一为 ``<scene>``，``<comment>`` / ``<line>`` 归一为 ``<cue>``，旧版
     ``<raw>`` 文本（若没有 scene）转成 ``<scene>`` 以保留画面信息。``<scene>`` 即使暂时为空
-    也保留，避免画面节点被误删。
+    也保留，避免画面节点被误删。根节点属性精简为仅 ``trigger``，去掉 frame_id/worth/
+    change/captured_at 等冗余追踪字段（frame_id 已在 ``<inspect_api>`` 完整 URL 中）。
     """
+    root.attrib.clear()
+    root.attrib["trigger"] = trigger or "auto"
     for elem in root.iter():
         if elem.text is not None:
             elem.text = elem.text.strip() or None
@@ -294,9 +283,9 @@ def _fix_inspect_api(root: ET.Element, frame_id: str, base_url: str = "") -> Non
     node.text = url
 
 
-def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str, change: str,
+def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
                    desc: str, cue: str, error: str, raw_text: str,
-                   degraded: bool, base_url: str = "") -> str:
+                   base_url: str = "") -> str:
     """把已解析/构造的 ``<watch_event>`` 压进 MAX_EVENT_CHARS，且绝不无声丢掉 ``<scene>``。
 
     中文：按优先级逐级裁剪，避免旧实现“直接重建只带 desc/cue 的紧凑 XML”把
@@ -334,8 +323,7 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str, change: str
         return xml
 
     # 4) 仍超长：紧凑重建（scene 优先保留）
-    return _build_compact_xml(frame_id, trigger, change, desc, cue, error, raw_text,
-                              degraded=degraded, base_attrs=dict(root.attrib),
+    return _build_compact_xml(frame_id, trigger, desc, cue, error, raw_text,
                               base_url=base_url)
 
 
@@ -370,7 +358,6 @@ def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> di
     if trigger not in ("auto", "quick"):
         match = _TRIGGER_IN_TEXT_RE.search(text)
         trigger = match.group(1).lower() if match else "auto"
-    change = str(meta.get("change") if meta.get("change") is not None else "").strip()
 
     block = _EVENT_BLOCK_RE.search(text)
     root = _parse_xml(block.group(0)) if block else None
@@ -386,18 +373,12 @@ def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> di
         desc = _clean_text(text, DESC_LIMIT)
         cue = ""
         raw_text = legacy_text
-        attrs = {"trigger": trigger or "auto", "legacy": "true"}
-        if frame_id:
-            attrs["frame_id"] = frame_id
-        if change:
-            attrs["change"] = change
-        root = ET.Element("watch_event", attrs)
+        root = ET.Element("watch_event", {"trigger": trigger or "auto"})
         ET.SubElement(root, "raw").text = legacy_text
     else:
         # 上游已给出结构化 XML：属性/子节点缺省时用 meta 与文本兜底补齐提取字段。
         frame_id = frame_id or _attr(root, "frame_id", "frameId", "id")
         trigger = _attr(root, "trigger") or trigger
-        change = _attr(root, "change") or change
         # 关键：Tohka 后端用 <scene> 写画面描述，必须和旧版 desc/description/summary 一样识别，
         # 否则 context 会出现“画面：”空白，超长重建时还会把画面整段丢掉。
         desc = _clean_text(
@@ -412,11 +393,11 @@ def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> di
 
     # 统一后处理（透传与降级两条路径一致）：完整 inspect_api + 数据节点白名单 + 单行紧凑 XML
     _fix_inspect_api(root, frame_id, base_url)
-    _compact_xml(root)
+    _compact_xml(root, trigger)
 
-    xml = _fit_event_xml(root, frame_id=frame_id, trigger=trigger, change=change,
+    xml = _fit_event_xml(root, frame_id=frame_id, trigger=trigger,
                          desc=desc, cue=cue, error=error, raw_text=raw_text,
-                         degraded=degraded, base_url=base_url)
+                         base_url=base_url)
 
     return {"xml": xml, "frame_id": frame_id, "trigger": trigger or "auto",
             "desc": desc, "cue": cue, "error": error,

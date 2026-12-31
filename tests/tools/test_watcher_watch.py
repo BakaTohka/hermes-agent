@@ -121,7 +121,10 @@ async def test_watch_xml_is_passed_through_with_hint_and_wakes_main_session(tmp_
 
     root = ET.fromstring(record["raw"])
     assert root.tag == "watch_event"
-    assert root.attrib["frame_id"] == _FRAME_ID and root.attrib["trigger"] == "auto"
+    # 属性只保留 trigger：frame_id/worth/change/captured_at 等冗余追踪字段已去掉
+    assert root.attrib == {"trigger": "auto"}
+    for attr in ("frame_id", "worth", "change", "captured_at"):
+        assert attr not in record["raw"]
     assert root.findtext("scene") == "屏幕上是游戏 BOSS 战"
     assert root.findtext("cue") == "这 BOSS 血条也太厚了吧"
     assert root.find("hint") is None, "不再输出重复的 <hint> 节点"
@@ -153,9 +156,8 @@ async def test_legacy_plain_text_is_wrapped_as_valid_xml(tmp_path):
     records, _ = read_events(tmp_path / "events.jsonl", 0)
     root = ET.fromstring(records[0]["raw"])
     assert root.tag == "watch_event"
-    assert root.attrib["trigger"] == "quick"
-    assert root.attrib["frame_id"] == "frame-legacy01"
-    assert root.attrib["legacy"] == "true"
+    assert root.attrib == {"trigger": "quick"}
+    assert "frame_id" not in records[0]["raw"] and "legacy" not in root.attrib
     assert root.find("raw") is None, "旧版 <raw> 归一为 <scene>，不再保留非数据节点"
     assert root.findtext("scene") == text, "原文必须转义后完整保留"
     assert root.find("hint") is None
@@ -203,7 +205,7 @@ async def test_oversized_xml_is_compacted_within_spool_limit(tmp_path):
     raw = records[0]["raw"]
     assert len(raw) <= 1000, "raw 不能被 spool 截断成半截非法 XML"
     root = ET.fromstring(raw)
-    assert root.tag == "watch_event" and root.attrib["frame_id"] == _FRAME_ID
+    assert root.tag == "watch_event" and root.attrib == {"trigger": "auto"}
     # 旧版 <desc> 归一为 <scene>，超长时截断而不是丢弃画面
     assert len(root.findtext("scene") or "") == watch.DESC_LIMIT
     assert len(root.findtext("cue") or "") == watch.CUE_LIMIT
@@ -330,7 +332,7 @@ def test_quick_event_without_cue_and_long_aux_still_has_scene():
     )
     info = watch.normalize_watch_event(_xml_event(xml, trigger="quick"), base_url=_BASE_URL)
     root = ET.fromstring(info["xml"])
-    assert root.attrib["trigger"] == "quick"
+    assert root.attrib == {"trigger": "quick"}
     assert root.findtext("scene") == "当前是代码编辑器"
     assert root.find("cue") is None
     assert root.find("error") is None
@@ -387,6 +389,7 @@ def test_build_report_is_compact_single_line_and_deduplicated():
     assert "tohka_speak" not in raw, "raw 只保留纯数据节点，不含指令文案"
     assert "{frame_id}" not in raw, "占位符必须全部替换"
     root = ET.fromstring(raw)
+    assert root.attrib == {"trigger": "auto"}, "属性只保留 trigger"
     assert root.findtext("inspect_api") == _FULL_FRAME_URL
     assert set(child.tag for child in list(root)) <= {
         "scene", "cue", "inspect_api", "error", "ui_context", "recent_background"
