@@ -1,19 +1,18 @@
-"""陪看模式视觉哨兵（``tools/watchers/watch.py``）与视觉 base64 支持的单测。
+"""陪看模式事件桥（``tools/watchers/watch.py``）单测。
 
-中文：全部网络请求都用 ``httpx.MockTransport`` 在内存里伪造，不连真实后端 / VLM；
-覆盖平淡忽略并撤思考姿势、精彩上报、90 秒冷却拦截、quick 无视冷却强制上报、
-帧 404 / VLM 失败安全降级，以及 vision.py 的 data URL / 原始 base64 输入。
+中文：覆盖新架构——本地 VLM 发来的 ``<watch_event>`` XML 原样透传并补 ``<hint>``、
+旧版/异常纯文本安全包装成合法 XML、超长事件压缩到 spool 上限内、daemon 写 spool 唤醒主会话、
+异常兜底撤思考姿势，以及按需回调 ``fetch_watch_frame`` 拉原图（全部用 httpx.MockTransport
+在内存里伪造，不连真实后端 / VLM）。
 """
 
 import asyncio
-import base64
-import json
-import time
+import xml.etree.ElementTree as ET
 
 import httpx
 import pytest
 
-from tools.watchers import reflex, vision, watch
+from tools.watchers import watch
 from tools.watchers.daemon import WatcherDaemon
 from tools.watchers.spool import read_events
 
@@ -23,7 +22,7 @@ _TOKEN = "watch-test-token-0000"
 
 
 class _FakeAdapter:
-    """最小适配器：记录 hold 调用，并提供 Tohka 后端地址 / token 给陪看哨兵。"""
+    """最小适配器：记录 hold 调用，供 daemon 处理 watch 事件时观察思考姿势。"""
 
     kind = "tohka"
 
@@ -50,8 +49,16 @@ class _FakeAdapter:
         self.closed = True
 
 
+def _daemon(tmp_path):
+    """构造带假适配器的 daemon；decide 不参与 watch 路径。"""
+    adapter = _FakeAdapter()
+    daemon = WatcherDaemon(kind="tohka", directory=tmp_path, adapter=adapter,
+                           decide=lambda event, recent: {"route": "ignore"})
+    return daemon, adapter
+
+
 def _frame_handler(*, status: int = 200, seen: list[dict] | None = None):
-    """伪造 ``GET /api/watch/frame/{id}``：校验 Bearer 与路径，返回 JPEG 或 404。"""
+    """伪造 ``GET /api/watch/frame/{id}``：校验 Bearer 与路径，返回 JPEG 或指定状态。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if seen is not None:
@@ -67,248 +74,174 @@ def _frame_handler(*, status: int = 200, seen: list[dict] | None = None):
     return handler
 
 
-def _vlm_handler(payload: dict | str, *, status: int = 200, seen: list[dict] | None = None):
-    """伪造视觉小模型：返回结构化 JSON 或指定 HTTP 状态，并记录请求体。"""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        if seen is not None:
-            seen.append({"url": str(request.url), "headers": dict(request.headers), "body": body})
-        if status != 200:
-            return httpx.Response(status, json={"error": "boom"})
-        content = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-
-    return handler
-
-
-def _daemon(tmp_path, *, clock, frame_status: int = 200, vlm_payload: dict | str | None = None,
-            vlm_status: int = 200, frame_seen: list[dict] | None = None,
-            vlm_seen: list[dict] | None = None):
-    """构造带假帧服务 / 假 VLM 的 daemon；哨兵用注入的 clock 与 env={} 避免受宿主机环境影响。"""
-    if vlm_payload is None:
-        vlm_payload = {"desc": "一只橘猫趴在键盘上", "worth": False, "cue": ""}
-    frame_transport = httpx.MockTransport(_frame_handler(status=frame_status, seen=frame_seen))
-    vlm_transport = httpx.MockTransport(_vlm_handler(vlm_payload, status=vlm_status, seen=vlm_seen))
-
-    def fetch(server_url: str, token: str, frame_id: str):
-        return watch.fetch_frame(server_url, token, frame_id, transport=frame_transport)
-
-    def analyze(jpeg: bytes):
-        return watch.analyze_frame(jpeg, config={"base_url": "https://vlm.example.test/v1",
-                                                 "api_key": "vk", "model": "vision-small"},
-                                   transport=vlm_transport)
-
-    adapter = _FakeAdapter()
-    daemon = WatcherDaemon(kind="tohka", directory=tmp_path, adapter=adapter,
-                           decide=lambda event, recent: {"route": "ignore"},
-                           clock=clock, mono=clock)
-    daemon._watch = watch.WatchSentinel(clock=clock, env={}, fetch=fetch, analyze=analyze)
-    return daemon, adapter
-
-
-def _watch_event(trigger: str = "auto", frame_id: str = _FRAME_ID) -> dict:
-    """构造后端 Prompter 注入的 watch 事件（与 Tohka-sama watch.py 的格式一致）。"""
+def _xml_event(xml: str, *, frame_id: str = _FRAME_ID, trigger: str = "auto",
+               change: float = 0.42, text: str | None = None) -> dict:
+    """构造本地 VLM 发来的 watch 事件（text 里是一段 <watch_event> XML）。"""
     return {
         "source": "watch",
-        "text": f"[陪看模式] 桌宠端发来一帧新画面（trigger={trigger}, change=0.12）。"
-                f"请调用 GET /api/watch/frame/{frame_id} 拉取画面后自然点评。",
+        "text": xml if text is None else text,
         "priority": 60,
-        "meta": {"frame_id": frame_id, "trigger": trigger, "change": 0.12},
+        "meta": {"frame_id": frame_id, "trigger": trigger, "change": change},
     }
 
 
 @pytest.mark.asyncio
-async def test_plain_frame_is_ignored_and_thinking_pose_cleared(tmp_path):
-    """平淡画面（worth=false）：不唤醒主会话，务必 hold(False) 撤思考姿势，只更新背景历史。"""
-    now = [1000.0]
-    frame_seen: list[dict] = []
-    vlm_seen: list[dict] = []
-    daemon, adapter = _daemon(tmp_path, clock=lambda: now[0],
-                              vlm_payload={"desc": "静止的桌面壁纸", "worth": False, "cue": ""},
-                              frame_seen=frame_seen, vlm_seen=vlm_seen)
-    assert await daemon.handle(_watch_event("auto")) == "ignored"
-    assert adapter.holds == [False], "忽略时必须撤掉桌宠思考姿势"
-    assert adapter.presented == []
-    assert not (tmp_path / "events.jsonl").exists(), "平淡画面不唤醒主会话"
-    assert frame_seen and frame_seen[0]["path"] == f"/api/watch/frame/{_FRAME_ID}"
-    assert frame_seen[0]["auth"] == f"Bearer {_TOKEN}"
-    # 帧以 data URL 内嵌进视觉请求，模型走注入的小模型端点。
-    assert vlm_seen and vlm_seen[0]["url"] == "https://vlm.example.test/v1/chat/completions"
-    image_url = vlm_seen[0]["body"]["messages"][1]["content"][1]["image_url"]["url"]
-    assert image_url.startswith("data:image/jpeg;base64,")
-    assert daemon._watch.background[-1]["desc"] == "静止的桌面壁纸"
-    assert daemon._watch.background[-1]["reason"] == "not_worth"
-    assert daemon._history["tohka"][-1]["text"] == "[陪看] 静止的桌面壁纸"
-    assert daemon.counters["ignored"] == 1 and daemon.counters["escalate"] == 0
+async def test_watch_xml_is_passed_through_with_hint_and_wakes_main_session(tmp_path):
+    """合法 <watch_event> XML 原样透传、补 <hint>，写 spool 唤醒主会话且不撤思考姿势。"""
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" change="0.42" worth="true">'
+        "<desc>屏幕上是游戏 BOSS 战</desc>"
+        "<cue>这 BOSS 血条也太厚了吧</cue>"
+        "</watch_event>"
+    )
+    event = _xml_event(xml, text=f"本地画面事件：\n{xml}\n请处理。")
+    info = watch.normalize_watch_event(event)
+    assert info["passthrough"] is True and info["degraded"] is False
+    assert info["frame_id"] == _FRAME_ID and info["trigger"] == "auto"
+    assert info["desc"] == "屏幕上是游戏 BOSS 战" and info["cue"] == "这 BOSS 血条也太厚了吧"
 
-
-@pytest.mark.asyncio
-async def test_worthwhile_frame_wakes_main_session_with_desc_and_cue(tmp_path):
-    """精彩画面（worth=true）：写 spool 唤醒主会话，附带画面描述与引子并提示只回 [SILENT]。"""
-    now = [1000.0]
-    daemon, adapter = _daemon(tmp_path, clock=lambda: now[0],
-                              vlm_payload={"desc": "屏幕上是游戏 BOSS 战", "worth": True,
-                                           "cue": "这 BOSS 血条也太厚了吧"})
-    assert await daemon.handle(_watch_event("auto")) == "escalate"
-    assert adapter.holds == [], "唤醒主会话时不撤思考姿势（由主会话通过桌宠说话时撤）"
+    daemon, adapter = _daemon(tmp_path)
+    assert await daemon.handle(event) == "escalate"
+    assert adapter.holds == [], "唤醒主会话时不撤思考姿势（由主会话说话时撤）"
     records, _ = read_events(tmp_path / "events.jsonl", 0)
     assert len(records) == 1
     record = records[0]
-    assert "陪看模式" in record["intent"] and "[SILENT]" in record["intent"]
-    assert "Telegram" in record["intent"]
+
+    root = ET.fromstring(record["raw"])
+    assert root.tag == "watch_event"
+    assert root.attrib["frame_id"] == _FRAME_ID and root.attrib["trigger"] == "auto"
+    assert root.findtext("desc") == "屏幕上是游戏 BOSS 战"
+    assert root.findtext("cue") == "这 BOSS 血条也太厚了吧"
+    hint = root.findtext("hint") or ""
+    assert f"GET /api/watch/frame/{_FRAME_ID}" in hint
+    assert "tohka_speak" in hint and "Telegram" in hint and "[SILENT]" in hint
+
+    assert "[SILENT]" in record["intent"] and "Telegram" in record["intent"]
     assert "游戏 BOSS 战" in record["context"] and "血条也太厚" in record["context"]
     assert record["cue"] == "这 BOSS 血条也太厚了吧"
-    assert record["raw"] == ""
-    assert daemon.counters["escalate"] == 1
-    assert daemon._watch.background[-1]["reason"] == "worth"
+    assert daemon.counters["escalate"] == 1 and daemon.counters["failed"] == 0
+    assert daemon._history["tohka"][-1]["text"].startswith("[陪看] 画面：")
 
 
 @pytest.mark.asyncio
-async def test_auto_cooldown_blocks_second_wake_for_90s(tmp_path):
-    """auto 触发 90 秒冷却：第一次上报后 90 秒内再次精彩也静默并撤 hold(False)，到期后恢复上报。"""
-    now = [1000.0]
-    daemon, adapter = _daemon(tmp_path, clock=lambda: now[0],
-                              vlm_payload={"desc": "屏幕上出现新关卡", "worth": True, "cue": "来了来了"})
-    assert await daemon.handle(_watch_event("auto")) == "escalate"
-    assert len(read_events(tmp_path / "events.jsonl", 0)[0]) == 1
+async def test_legacy_plain_text_is_wrapped_as_valid_xml(tmp_path):
+    """旧版纯文本（非 XML）安全转义包装成合法 <watch_event>，frame_id 可从文本兜底提取。"""
+    text = '旧版提示：请拉图 /api/watch/frame/frame-legacy01 并看 <frame> & "画面" 一下'
+    event = {"source": "watch", "text": text, "priority": 60, "meta": {"trigger": "quick"}}
+    info = watch.normalize_watch_event(event)
+    assert info["passthrough"] is False and info["degraded"] is True
+    assert info["frame_id"] == "frame-legacy01" and info["trigger"] == "quick"
 
-    now[0] += 30.0  # 30 秒后：仍在冷却
-    assert await daemon.handle(_watch_event("auto")) == "ignored"
-    assert adapter.holds == [False], "冷却静默同样要撤掉思考姿势"
-    assert len(read_events(tmp_path / "events.jsonl", 0)[0]) == 1, "冷却期间不重复唤醒"
-    assert daemon._watch.background[-1]["reason"] == "cooldown"
-
-    now[0] += 61.0  # 距上次 auto 唤醒 91 秒：冷却结束
-    assert await daemon.handle(_watch_event("auto")) == "escalate"
-    assert len(read_events(tmp_path / "events.jsonl", 0)[0]) == 2
-
-
-@pytest.mark.asyncio
-async def test_quick_trigger_ignores_cooldown_and_always_wakes(tmp_path):
-    """quick（一键随手看）不受冷却限制、无视 worth 必唤醒；也不重置 auto 的冷却。"""
-    now = [1000.0]
-    daemon, adapter = _daemon(tmp_path, clock=lambda: now[0],
-                              vlm_payload={"desc": "普通桌面", "worth": False, "cue": ""})
-    # 先让 auto 成功上报一次进入冷却（改用 worth=true 的 VLM）。
-    daemon._watch = watch.WatchSentinel(
-        clock=lambda: now[0], env={},
-        fetch=daemon._watch._fetch,
-        analyze=lambda jpeg: {"desc": "游戏画面", "worth": True, "cue": "打得不错"})
-    assert await daemon.handle(_watch_event("auto")) == "escalate"
-    assert len(read_events(tmp_path / "events.jsonl", 0)[0]) == 1
-
-    # 冷却中、worth=false 的 quick 仍然必须唤醒。
-    daemon._watch._analyze = lambda jpeg: {"desc": "随手截的一帧", "worth": False, "cue": ""}
-    now[0] += 10.0
-    assert await daemon.handle(_watch_event("quick")) == "escalate"
+    daemon, adapter = _daemon(tmp_path)
+    assert await daemon.handle(event) == "escalate"
     records, _ = read_events(tmp_path / "events.jsonl", 0)
-    assert len(records) == 2
-    assert "一键随手看" in records[1]["intent"] and "[SILENT]" in records[1]["intent"]
-    assert "随手截的一帧" in records[1]["context"]
+    root = ET.fromstring(records[0]["raw"])
+    assert root.tag == "watch_event"
+    assert root.attrib["trigger"] == "quick"
+    assert root.attrib["frame_id"] == "frame-legacy01"
+    assert root.attrib["legacy"] == "true"
+    assert root.findtext("raw") == text, "原文必须转义后完整保留"
+    hint = root.findtext("hint") or ""
+    assert "GET /api/watch/frame/frame-legacy01" in hint and "tohka_speak" in hint
     assert adapter.holds == []
 
-    # quick 不重置 auto 冷却：距首次 auto 仅 20 秒，auto 依然被冷却拦截。
-    daemon._watch._analyze = lambda jpeg: {"desc": "游戏画面", "worth": True, "cue": "再来"}
-    now[0] += 10.0
-    assert await daemon.handle(_watch_event("auto")) == "ignored"
-    assert adapter.holds == [False]
-    assert len(read_events(tmp_path / "events.jsonl", 0)[0]) == 2
+
+@pytest.mark.asyncio
+async def test_malformed_or_empty_event_falls_back_safely(tmp_path):
+    """XML 未闭合 / 空文本：不抛异常，兜底包装成合法 XML 并照常唤醒主会话。"""
+    bad = f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><desc>没闭合'
+    daemon, adapter = _daemon(tmp_path)
+    assert await daemon.handle(_xml_event(bad, text=bad)) == "escalate"
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    root = ET.fromstring(records[0]["raw"])
+    assert root.tag == "watch_event" and root.findtext("raw") == bad
+    assert "tohka_speak" in (root.findtext("hint") or "")
+
+    (tmp_path / "empty").mkdir()
+    daemon2, _ = _daemon(tmp_path / "empty")
+    assert await daemon2.handle({"source": "watch", "text": "", "meta": {}}) == "escalate"
+    records2, _ = read_events(tmp_path / "empty" / "events.jsonl", 0)
+    root2 = ET.fromstring(records2[0]["raw"])
+    assert root2.tag == "watch_event"
+    assert "上游未提供画面文本" in (root2.findtext("raw") or "")
+    assert "GET /api/watch/frame/{frame_id}" in (root2.findtext("hint") or "")
+    assert adapter.holds == []
 
 
 @pytest.mark.asyncio
-async def test_frame_404_and_vlm_failure_degrade_safely(tmp_path):
-    """帧 404 / VLM 失败：auto 静默降级（撤 hold、不唤醒、不抛异常）；quick 用兜底文案仍唤醒。"""
-    now = [1000.0]
-    daemon, adapter = _daemon(tmp_path, clock=lambda: now[0], frame_status=404)
-    assert await daemon.handle(_watch_event("auto")) == "ignored"
+async def test_oversized_xml_is_compacted_within_spool_limit(tmp_path):
+    """超长 XML 按字段上限重建紧凑 XML，保证可解析且不超过 spool raw 上限（1000）。"""
+    huge = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}">'
+        f"<desc>{'甲' * 5000}</desc><cue>{'乙' * 500}</cue>"
+        "</watch_event>"
+    )
+    daemon, _ = _daemon(tmp_path)
+    assert await daemon.handle(_xml_event(huge)) == "escalate"
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    raw = records[0]["raw"]
+    assert len(raw) <= 1000, "raw 不能被 spool 截断成半截非法 XML"
+    root = ET.fromstring(raw)
+    assert root.tag == "watch_event" and root.attrib["frame_id"] == _FRAME_ID
+    assert len(root.findtext("desc") or "") == watch.DESC_LIMIT
+    assert len(root.findtext("cue") or "") == watch.CUE_LIMIT
+    assert "tohka_speak" in (root.findtext("hint") or "")
+
+
+def test_xml_attribute_fallback_for_desc_and_cue():
+    """XML 的 desc/cue 写在属性上时也能提取，且已有 <hint> 会被更新而不是重复追加。"""
+    xml = (f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" desc="属性里的画面" '
+           f'cue="属性引子"><hint>旧提示</hint></watch_event>')
+    info = watch.normalize_watch_event({"source": "watch", "text": xml, "meta": {}})
+    assert info["passthrough"] is True
+    assert info["desc"] == "属性里的画面" and info["cue"] == "属性引子"
+    assert info["trigger"] == "quick" and info["frame_id"] == _FRAME_ID
+    root = ET.fromstring(info["xml"])
+    hints = [child for child in list(root) if child.tag == "hint"]
+    assert len(hints) == 1 and "tohka_speak" in (hints[0].text or "")
+
+
+def test_fetch_watch_frame_is_on_demand_and_supports_env_defaults(monkeypatch):
+    """fetch_watch_frame 按需拉图：校验路径/Bearer，404 与非法 id 返回 None，支持环境变量兜底。"""
+    # 先清掉宿主机可能存在的 Tohka 环境变量，确保“未配置地址不发请求”的断言不受影响。
+    monkeypatch.delenv("TOHKA_SERVER_URL", raising=False)
+    monkeypatch.delenv("TOHKA_MCP_TOKEN", raising=False)
+    seen: list[dict] = []
+    transport = httpx.MockTransport(_frame_handler(seen=seen))
+    assert watch.fetch_watch_frame(_FRAME_ID, server_url="http://backend.test", token=_TOKEN,
+                                   transport=transport) == _JPEG
+    assert seen[0]["path"] == f"/api/watch/frame/{_FRAME_ID}"
+    assert seen[0]["auth"] == f"Bearer {_TOKEN}"
+
+    assert watch.fetch_watch_frame("../etc/passwd", server_url="http://backend.test",
+                                   token=_TOKEN, transport=transport) is None
+    assert watch.fetch_watch_frame(_FRAME_ID, server_url="", token=_TOKEN,
+                                   transport=transport) is None, "没有后端地址时不发请求"
+    assert len(seen) == 1
+
+    not_found = httpx.MockTransport(_frame_handler(status=404))
+    assert watch.fetch_watch_frame(_FRAME_ID, server_url="http://backend.test", token=_TOKEN,
+                                   transport=not_found) is None
+
+    monkeypatch.setenv("TOHKA_SERVER_URL", "http://backend.test")
+    monkeypatch.setenv("TOHKA_MCP_TOKEN", _TOKEN)
+    seen.clear()
+    env_transport = httpx.MockTransport(_frame_handler(seen=seen))
+    assert watch.fetch_watch_frame(_FRAME_ID, transport=env_transport) == _JPEG
+    assert seen and seen[0]["auth"] == f"Bearer {_TOKEN}"
+
+
+@pytest.mark.asyncio
+async def test_daemon_watch_failure_clears_thinking_pose(tmp_path, monkeypatch):
+    """watch 处理抛异常：计 failed、撤思考姿势、不写 spool、不抛出。"""
+    def boom(event):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(watch, "build_report", boom)
+    daemon, adapter = _daemon(tmp_path)
+    event = _xml_event(f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><desc>x</desc></watch_event>')
+    assert await daemon.handle(event) == "failed"
     assert adapter.holds == [False]
+    assert daemon.counters["failed"] == 1 and daemon.counters["escalate"] == 0
+    assert daemon.last_error == "RuntimeError"
     assert not (tmp_path / "events.jsonl").exists()
-    assert "读取失败" in daemon._watch.background[-1]["desc"]
-    assert daemon._watch.background[-1]["reason"] == "frame_failed"
-
-    # 帧正常但 VLM 500：同样安全降级。
-    (tmp_path / "vlm").mkdir()
-    daemon2, adapter2 = _daemon(tmp_path / "vlm", clock=lambda: now[0], vlm_status=500)
-    assert await daemon2.handle(_watch_event("auto")) == "ignored"
-    assert adapter2.holds == [False]
-    assert not (tmp_path / "vlm" / "events.jsonl").exists()
-    assert "无法识别" in daemon2._watch.background[-1]["desc"]
-    assert daemon2._watch.background[-1]["reason"] == "vision_failed"
-
-    # quick 遇 VLM 失败仍必须唤醒主会话，用降级文案提示自然带过。
-    (tmp_path / "quick").mkdir()
-    daemon3, adapter3 = _daemon(tmp_path / "quick", clock=lambda: now[0], vlm_status=500)
-    assert await daemon3.handle(_watch_event("quick")) == "escalate"
-    records, _ = read_events(tmp_path / "quick" / "events.jsonl", 0)
-    assert len(records) == 1 and "没看清" in records[0]["intent"]
-    assert "没看清" in records[0]["context"]
-    assert adapter3.holds == []
-
-
-def test_fetch_frame_rejects_bad_id_and_vlm_parse_failure_returns_none():
-    """非法 frame_id 不发请求；VLM 返回非 JSON / 空内容时 analyze_frame 返回 None。"""
-    assert watch.fetch_frame("http://backend.test", _TOKEN, "../etc/passwd") is None
-    assert watch.fetch_frame("", _TOKEN, _FRAME_ID) is None
-    cases = [
-        ("not json", None),
-        (json.dumps({"desc": "", "worth": True, "cue": "x"}), None),
-        (json.dumps({"desc": "画面", "worth": "false", "cue": "x"}, ensure_ascii=False),
-         {"desc": "画面", "worth": False, "cue": "x"}),
-    ]
-    for payload, expected in cases:
-        transport = httpx.MockTransport(_vlm_handler(payload))
-        result = watch.analyze_frame(_JPEG, config={"base_url": "https://vlm.example.test/v1",
-                                                    "api_key": "vk", "model": "vision-small"},
-                                     transport=transport)
-        assert result == expected
-
-
-def test_watch_vision_config_defaults_to_reflex_and_supports_overrides(monkeypatch):
-    """视觉端点默认复用 reflex.resolve_endpoint()，TOHKA_WATCH_VISION_* 可逐项覆盖；冷却可配置。"""
-    endpoint = {"base_url": "http://magpie.example.test/v1/", "api_key": "rk", "model": "group/auto"}
-    monkeypatch.setattr(reflex, "resolve_endpoint", lambda *a, **k: dict(endpoint))
-    assert watch.resolve_vision_config({}) == {
-        "base_url": "http://magpie.example.test/v1", "api_key": "rk", "model": "group/auto"}
-    assert watch.resolve_vision_config({
-        watch.VISION_MODEL_ENV: "vl-small",
-        watch.VISION_BASE_URL_ENV: "https://vlm.example.test/v1/",
-        watch.VISION_API_KEY_ENV: "vk",
-    }) == {"base_url": "https://vlm.example.test/v1", "api_key": "vk", "model": "vl-small"}
-    assert watch.cooldown_s({}) == 90.0
-    assert watch.cooldown_s({watch.COOLDOWN_ENV: "120"}) == 120.0
-    assert watch.cooldown_s({watch.COOLDOWN_ENV: "bad"}) == 90.0
-
-
-def _vision_client(handler) -> vision.VisionClient:
-    """用 httpx.MockTransport 构造视觉客户端（不发真实网络请求）。"""
-    return vision.VisionClient("https://api.example.test/v1/", "test-key", "vision-model",
-                               transport=httpx.MockTransport(handler))
-
-
-def test_vision_accepts_data_url_and_raw_base64_while_keeping_http_urls():
-    """vision.py 支持 data URL 与原始 base64 图片输入，HTTP URL 行为保持不变。"""
-    calls: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        calls.append({"url": str(request.url), "body": body})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "一张测试图"}}]})
-
-    client = _vision_client(handler)
-    raw_b64 = base64.b64encode(_JPEG).decode("ascii")
-    data_url = f"data:image/jpeg;base64,{raw_b64}"
-
-    assert client.describe(data_url) == "一张测试图"
-    assert calls[-1]["body"]["messages"][1]["content"][1]["image_url"]["url"] == data_url
-    # 同一张图的原始 base64 归一成同一 data URL，命中缓存，不再重复请求。
-    assert client.describe(raw_b64) == "一张测试图"
-    assert len(calls) == 1
-    # 原有 HTTP URL 原样透传。
-    assert client.describe("https://img.example.test/a.jpg") == "一张测试图"
-    assert calls[-1]["body"]["messages"][1]["content"][1]["image_url"]["url"] == "https://img.example.test/a.jpg"
-    assert len(calls) == 2
-    # 非法 base64 不发请求、返回 None。
-    assert client.describe("not-a-valid-image-url") is None
-    assert len(calls) == 2
-    assert vision.image_bytes_to_data_url(_JPEG).startswith("data:image/jpeg;base64,")

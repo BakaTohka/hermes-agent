@@ -223,8 +223,6 @@ class WatcherDaemon:
         self._sleep = sleep
         self._clock = clock
         self._mono = mono
-        # 陪看模式哨兵：自动搭话冷却与画面背景只在内存，冷却时钟复用 daemon 的单调时钟。
-        self._watch = watch.WatchSentinel(clock=mono)
         self._stopping = asyncio.Event()
         # 近期对话历史，按会话键隔离：{"tohka": [...], "qq_private:7": [...]}（QQ 群改用下面的 _messages）。
         self._history: dict[str, list[dict[str, Any]]] = {}
@@ -679,37 +677,25 @@ class WatcherDaemon:
         return timeout
 
     async def _handle_watch(self, event: dict[str, Any], started: float) -> str:
-        """处理陪看模式（``source="watch"``）事件：拉帧、看图、按冷却决定唤醒或静默。
+        """处理陪看模式（``source="watch"``）事件：透传/包装本地 XML 并唤醒主会话。
 
-        中文：取帧与视觉请求是同步网络调用，放到工作线程里执行，避免阻塞事件循环。
-        - ``escalate``：把画面描述与引子写进 spool 唤醒主会话（提示桌宠说完后只回 ``[SILENT]``）；
-        - ``ignore``（平淡、冷却中或 auto 降级）：调用 ``adapter.hold(False)`` 撤掉桌宠思考姿势，
-          只把画面描述写进该会话的近期背景历史，供后续对话参考；
+        中文：画面描述、平淡过滤与冷却已在桌宠端本地 VLM 完成，这里不再拉图或调用视觉模型：
+        - ``watch.build_report`` 把上游 ``<watch_event>`` XML 解析/规范化（非 XML 则安全包装成
+          合法 XML），写入 spool 唤醒主会话，并附带按需拉原图与桌宠搭话的 XML 提示；
+        - 最近一条陪看摘要留在 ``tohka`` 会话历史里，供后续对话的反射层参考；
         - 任何异常只计 failed 并记异常类型名，同时尽量撤掉思考姿势，绝不抛出。
         """
         watch = self._watch_module
         source = watch.WATCH_SOURCE
         try:
-            # 复用 Tohka 适配器的后端地址与 Bearer token；适配器没有时退回环境变量。
-            server_url = str(getattr(self.adapter, "server_url", "") or os.environ.get("TOHKA_SERVER_URL", "")).strip()
-            token = str(getattr(self.adapter, "_token", "") or getattr(self.adapter, "token", "")
-                        or os.environ.get("TOHKA_MCP_TOKEN", "")).strip()
-            result = await asyncio.to_thread(self._watch.process, event,
-                                             server_url=server_url, token=token)
-            desc = str(result.get("desc") or "")
-            if result.get("action") == "escalate":
-                self._spool.append_event(self.directory, watch.build_report(result))
-                self.counters["escalate"] += 1
-                outcome = "escalate"
-            else:
-                hold = getattr(self.adapter, "hold", None)
-                if callable(hold):
-                    await hold(False)  # 静默/忽略时务必撤掉后端在交出事件时打开的思考姿势
-                self.counters["ignored"] += 1
-                outcome = "ignored"
-            # 背景上下文：最近一帧的画面描述留在 tohka 会话历史里，后续对话的反射层能看到。
-            self._history_push("tohka", {"source": source, "text": f"[陪看] {desc}"[:200],
-                                         "zh": str(result.get("reason") or outcome), "time": ""})
+            report = watch.build_report(event)
+            self._spool.append_event(self.directory, report)
+            self.counters["escalate"] += 1
+            outcome = "escalate"
+            # 背景上下文：最近一次陪看的画面摘要留在 tohka 会话历史里，后续对话的反射层能看到。
+            summary = str(report.get("context") or report.get("intent") or "")
+            self._history_push("tohka", {"source": source, "text": f"[陪看] {summary}"[:200],
+                                         "zh": outcome, "time": ""})
             self.last_error = None
         except Exception as exc:
             self.counters["failed"] += 1
@@ -756,7 +742,7 @@ class WatcherDaemon:
         raw_meta = event.get("meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         if source == self._watch_module.WATCH_SOURCE:
-            # 陪看模式：拉帧 -> 视觉哨兵判定 -> 值得/quick 唤醒主会话，否则撤思考姿势并只记背景。
+            # 陪看模式：直接透传/包装本地 VLM 发来的 <watch_event> XML，写 spool 唤醒主会话。
             return await self._handle_watch(event, started)
         if source == self._qq.SELF_SOURCE:
             # 十香自己发的消息（回显）：只进该会话的历史，不判定、不上报、不在频道应答。
