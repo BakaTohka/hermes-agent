@@ -296,7 +296,7 @@ def test_a_sent_group_line_reaches_the_daemons_multi_turn_messages(tmp_path, mon
 
 def test_the_schema_offers_send_and_the_handler_passes_its_arguments_through(monkeypatch):
     props = registry.get_schema("watcher")["parameters"]["properties"]
-    assert props["action"]["enum"] == ["start", "stop", "status", "send", "history"]
+    assert props["action"]["enum"] == ["start", "stop", "status", "send", "history", "inspect"]
     assert {"target", "text", "segments", "limit"} <= set(props) and "reserved" not in props["kind"]["description"]
     assert props["segments"]["type"] == "array"
     assert props["limit"]["type"] == "integer" and props["limit"]["maximum"] == 30

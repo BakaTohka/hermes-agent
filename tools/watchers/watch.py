@@ -10,6 +10,9 @@
    ``<watch_event>``，保证主会话拿到的永远是结构清晰、可解析的 XML。
 2. ``fetch_watch_frame(frame_id)``：按需回调 ``GET /api/watch/frame/{frame_id}`` 拉取 JPEG
    原图，仅在主会话确实需要细看时调用；帧只在内存中处理，不落盘、不写日志。
+3. ``download_watch_frame`` / ``resolve_frame_target``：给 ``watcher(action='inspect')`` 工具
+   复用的拉帧入口——前者返回 (bytes, 脱敏错误说明)，能区分 404/网络异常；后者把 frame_id
+   或完整 ``<inspect_api>`` URL 统一解析成 (frame_id, 基地址)，落盘由工具层负责。
 
 边界：
 - XML 解析失败、字段缺失、内容过长都不抛异常：能解析就透传，不能解析就降级包装为合法 XML；
@@ -45,6 +48,8 @@ RAW_TEXT_LIMIT = 300
 LEGACY_TEXT_LIMIT = 600
 # 匹配上游事件文本里完整的一段 <watch_event ...>...</watch_event>（可能夹在提示语之间）。
 _EVENT_BLOCK_RE = re.compile(r"<watch_event\b[^>]*>.*?</watch_event>", re.DOTALL | re.IGNORECASE)
+# 完整 inspect_api URL（origin + /api/watch/frame/{frame_id}）的解析规则：用于工具 inspect 动作。
+_TARGET_URL_RE = re.compile(r"^(https?://[^/?#\s]+)/api/watch/frame/([A-Za-z0-9._-]{1,80})/?$", re.IGNORECASE)
 # frame_id 只允许常见安全字符，防止拼进 URL 时出现路径穿越。
 _FRAME_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _FRAME_ID_IN_TEXT_RE = re.compile(r"/api/watch/frame/([A-Za-z0-9._-]{1,80})")
@@ -93,20 +98,39 @@ def _frame_url(frame_id: str, base_url: str = "") -> str:
     return base + path if base else path
 
 
-def fetch_watch_frame(frame_id: str, *, server_url: str = "", token: str = "",
-                      timeout: float = FRAME_TIMEOUT_S,
-                      transport: httpx.BaseTransport | None = None) -> bytes | None:
-    """按需从 Tohka 后端拉一帧 JPEG：成功返回内存 bytes，404/超时/异常返回 None。
+def resolve_frame_target(target: str) -> tuple[str, str]:
+    """把 inspect 的 target 解析成 ``(frame_id, origin)``：支持裸 frame_id 或完整 ``<inspect_api>`` URL。
+
+    中文：origin 仅在 target 是完整 URL 时返回（如 ``http://100.100.39.39:8000``），裸 frame_id 时
+    为空串，由调用方按环境变量/配置推导基地址；无法识别（路径穿越、带占位符、别的路径）时
+    frame_id 为空串，调用方据此拒绝，绝不把未校验的输入拼进请求 URL。
+    """
+    text = str(target or "").strip()
+    match = _TARGET_URL_RE.fullmatch(text)
+    if match:
+        return match.group(2), match.group(1).rstrip("/")
+    if _FRAME_ID_RE.fullmatch(text):
+        return text, ""
+    return "", ""
+
+
+def download_watch_frame(frame_id: str, *, server_url: str = "", token: str = "",
+                         timeout: float = FRAME_TIMEOUT_S,
+                         transport: httpx.BaseTransport | None = None) -> tuple[bytes | None, str]:
+    """按需从 Tohka 后端拉一帧 JPEG：返回 ``(bytes, "")``，失败返回 ``(None, 脱敏错误说明)``。
 
     中文：GET ``{server_url}/api/watch/frame/{frame_id}``，有 token 时带 Bearer 认证。
     server_url / token 未显式传入时从 ``TOHKA_SERVER_URL`` / ``TOHKA_MCP_TOKEN`` 兜底读取。
-    不打印、不落盘帧内容；日志只含状态码或异常类型名。
+    与 fetch_watch_frame 的区别：失败原因可区分（缺地址、非法 id、HTTP 404/401 等、网络异常、
+    空帧/超限），供工具 inspect 回报给模型；错误文本只含状态码与异常类型名，绝不含 token 或响应体。
     """
     base = str(server_url or os.environ.get("TOHKA_SERVER_URL") or "").strip().rstrip("/")
     auth = str(token or os.environ.get("TOHKA_MCP_TOKEN") or "").strip()
     frame = str(frame_id or "").strip()
-    if not base or not _FRAME_ID_RE.fullmatch(frame):
-        return None
+    if not base:
+        return None, "no Tohka backend address configured (set TOHKA_SERVER_URL or TOHKA_MCP_URL)"
+    if not _FRAME_ID_RE.fullmatch(frame):
+        return None, "invalid frame_id"
     url = base + FRAME_PATH + quote(frame, safe="")
     headers = {"Accept": "image/jpeg"}
     if auth:
@@ -116,14 +140,29 @@ def fetch_watch_frame(frame_id: str, *, server_url: str = "", token: str = "",
             response = client.get(url, headers=headers)
     except httpx.HTTPError as exc:
         log.warning("watch frame fetch failed: error=%s", type(exc).__name__)
-        return None
+        return None, f"could not reach the Tohka backend ({type(exc).__name__})"
     if response.status_code != 200:
         log.warning("watch frame fetch failed: HTTP %s", response.status_code)
-        return None
+        if response.status_code == 404:
+            return None, "frame not found or expired (HTTP 404)"
+        return None, f"Tohka backend returned HTTP {response.status_code}"
     data = response.content
     if not data or len(data) > MAX_FRAME_BYTES:
         log.warning("watch frame fetch failed: bytes=%s", len(data or b""))
-        return None
+        return None, f"empty or oversized frame ({len(data or b'')} bytes)"
+    return data, ""
+
+
+def fetch_watch_frame(frame_id: str, *, server_url: str = "", token: str = "",
+                      timeout: float = FRAME_TIMEOUT_S,
+                      transport: httpx.BaseTransport | None = None) -> bytes | None:
+    """按需从 Tohka 后端拉一帧 JPEG：成功返回内存 bytes，404/超时/异常返回 None。
+
+    中文：兼容旧入口，直接复用 download_watch_frame；不打印、不落盘帧内容，
+    日志只含状态码或异常类型名。
+    """
+    data, _ = download_watch_frame(frame_id, server_url=server_url, token=token,
+                                   timeout=timeout, transport=transport)
     return data
 
 

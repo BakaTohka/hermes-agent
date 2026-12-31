@@ -38,6 +38,8 @@ HEARTBEAT_STALE_S = 90.0
 # action="history" 读取群聊记录的默认条数与上限（条）。
 HISTORY_DEFAULT_LIMIT = 15
 HISTORY_MAX_LIMIT = 30
+# action="inspect" 拉取的原图落盘目录：固定 scratch，方便十香直接拿返回的 path 调 vision_analyze。
+INSPECT_DIR = Path("/root/.hermes/cache/scratch")
 
 WATCHER_SCHEMA: dict[str, Any] = {
     "name": "watcher",
@@ -47,17 +49,20 @@ WATCHER_SCHEMA: dict[str, Any] = {
         "and wakes you with one line, [WATCHER <kind>] {...}, for anything that needs your memory "
         "or tools. Nothing to resume: the listener stays up until stopped. "
         "With action='send' and kind='qq' it posts one message to a QQ group or a QQ private chat. "
-        "With action='history' and kind='qq' it reads the recent messages of a QQ group."
+        "With action='history' and kind='qq' it reads the recent messages of a QQ group. "
+        "With action='inspect' and kind='tohka' it downloads the original watch frame (target is a "
+        "frame_id or the full inspect_api URL) to local scratch and returns its path for vision_analyze."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "status", "send", "history"],
+                "enum": ["start", "stop", "status", "send", "history", "inspect"],
                 "description": "start the listener (returns at once; starting a running one changes nothing), "
-                               "stop it, report whether it is up, send one message on QQ, or read recent QQ "
-                               "group messages (kind='qq' only).",
+                               "stop it, report whether it is up, send one message on QQ, read recent QQ "
+                               "group messages (kind='qq' only), or fetch the original watch frame to local "
+                               "scratch (kind='tohka' only).",
             },
             "kind": {
                 "type": "string",
@@ -70,7 +75,10 @@ WATCHER_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "send only: where the message goes. A group number or 'group:<id>' posts to that "
                                "QQ group (it must be in the group whitelist); 'private:<qq>' or 'user:<qq>' sends a "
-                               "direct message. Leave it out for a group only when the whitelist holds exactly one group.",
+                               "direct message. Leave it out for a group only when the whitelist holds exactly one group. "
+                               "history only: the QQ group number or 'group:<id>'. "
+                               "inspect only: the frame_id (e.g. '2f99a9ef312449ff') or the full inspect_api URL "
+                               "(e.g. 'http://100.100.39.39:8000/api/watch/frame/2f99a9ef312449ff').",
             },
             "text": {
                 "type": "string",
@@ -555,17 +563,55 @@ def _history(kind: str, target: Any, limit: Any = None) -> str:
     return _result(ok=True, action="history", kind="qq", group_id=group_id, count=len(records), messages=records)
 
 
+def _inspect(kind: str, target: Any) -> str:
+    """action='inspect'：一键拉取陪看原图保存到本地 scratch，返回路径供 vision_analyze 看图。
+
+    中文：仅 kind="tohka" 支持。target 可传裸 frame_id（如 ``2f99a9ef312449ff``）或完整
+    ``<inspect_api>`` URL（如 ``http://100.100.39.39:8000/api/watch/frame/2f99a9ef312449ff``）。
+    基地址按 TOHKA_SERVER_URL → 配置里的 MCP 条目 → TOHKA_MCP_URL → target 自带的 origin 顺序推导，
+    token 复用 channel_token（TOHKA_MCP_TOKEN 或 MCP 头），全程不返回、不落日志。
+    图片写入 ``INSPECT_DIR/watch_frame_<frame_id>.jpg``，返回 path 与 bytes；404/过期/网络异常
+    等失败一律转成脱敏的拒绝结果（ok=False）。
+    """
+    from tools.watchers import watch
+
+    if kind != "tohka":
+        return _refusal(f"Only the 'tohka' watcher can inspect frames; the '{kind}' channel has none.", kind=kind)
+    raw_target = str(target or "").strip()
+    if not raw_target:
+        return _refusal("inspect needs target: a frame_id (e.g. '2f99a9ef312449ff') or the full "
+                        "<inspect_api> URL", kind=kind)
+    frame_id, target_origin = watch.resolve_frame_target(raw_target)
+    if not frame_id:
+        return _refusal("target must be a frame_id or a full http(s) inspect_api URL ending in "
+                        "/api/watch/frame/<frame_id>", kind=kind)
+    config = _config()
+    base = _server_url(config) or watch._server_base_url() or target_origin
+    token = channel_token(config, "tohka")
+    data, error = watch.download_watch_frame(frame_id, server_url=base, token=token)
+    if data is None:
+        return _refusal(error or "could not fetch the watch frame", kind=kind, frame_id=frame_id)
+    path = INSPECT_DIR / f"watch_frame_{frame_id}.jpg"
+    try:
+        INSPECT_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        return _refusal(f"could not save the watch frame ({type(exc).__name__})", kind=kind, frame_id=frame_id)
+    return _result(ok=True, action="inspect", kind="tohka", frame_id=frame_id, path=str(path),
+                   bytes=len(data))
+
+
 def watcher(action: str = "status", kind: str = "", target: Any = None, text: Any = None,
             segments: Any = None, limit: Any = None, **kwargs: Any) -> str:
-    """``watcher(action='start'|'stop'|'status'|'send'|'history', kind=...)``: one compact JSON object.
+    """``watcher(action='start'|'stop'|'status'|'send'|'history'|'inspect', kind=...)``: one compact JSON object.
 
-    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status / _send / _history；
-    ValueError / OSError（非法 kind、状态目录不可读等）统一转成拒绝结果，不把异常抛给模型。
+    中文：工具入口。规范化 action / kind 并校验后分发到 _start / _stop / _status / _send / _history /
+    _inspect；ValueError / OSError（非法 kind、状态目录不可读等）统一转成拒绝结果，不把异常抛给模型。
     """
     action = str(action or "status").strip().lower()
     kind = str(kind or "").strip().lower()
-    if action not in ("start", "stop", "status", "send", "history"):
-        return _refusal(f"Unknown action '{action}'. Use start, stop, status, send, or history.")
+    if action not in ("start", "stop", "status", "send", "history", "inspect"):
+        return _refusal(f"Unknown action '{action}'. Use start, stop, status, send, history, or inspect.")
     if not kind:
         return _refusal("watcher needs kind (the channel, e.g. 'tohka' or 'qq').")
     try:
@@ -577,6 +623,8 @@ def watcher(action: str = "status", kind: str = "", target: Any = None, text: An
             return _send(kind, target, text, segments)
         if action == "history":
             return _history(kind, target, limit)
+        if action == "inspect":
+            return _inspect(kind, target)
         return _status(kind)
     except (ValueError, OSError) as exc:  # a bad kind or an unreadable state directory
         return _refusal(str(exc), kind=kind)

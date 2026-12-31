@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import json
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -16,6 +17,8 @@ from tools.watchers import watch
 from tools.watchers.daemon import WatcherDaemon
 from tools.watchers.spool import read_events
 
+# 记录未被 monkeypatch 的原始拉帧函数：inspect 测试多次调用 _inspect_env 时都从它注入 MockTransport。
+_REAL_DOWNLOAD = watch.download_watch_frame
 _JPEG = b"\xff\xd8\xff\xe0" + b"fake-jpeg-body"
 _FRAME_ID = "frame-abc123"
 _TOKEN = "watch-test-token-0000"
@@ -423,3 +426,84 @@ def test_inspect_api_full_url_resolution(monkeypatch):
     root = ET.fromstring(watch.normalize_watch_event(event)["xml"])
     assert root.findtext("inspect_api") == f"/api/watch/frame/{_FRAME_ID}"
     assert "{frame_id}" not in watch.normalize_watch_event(event)["xml"]
+
+
+# ── watcher(action="inspect"): 一键拉陪看原图到本地 scratch ──────────────────────
+
+def _inspect_env(monkeypatch, tmp_path, *, transport, base_url="", token=_TOKEN):
+    """准备 inspect 的隔离环境：清掉宿主 Tohka 变量、固定 scratch 目录、把 MockTransport 注入拉帧入口。"""
+    from tools import watcher_tool
+
+    for name in ("TOHKA_SERVER_URL", "TOHKA_MCP_URL", "TOHKA_MCP_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    if base_url:
+        monkeypatch.setenv("TOHKA_SERVER_URL", base_url)
+    if token:
+        monkeypatch.setenv("TOHKA_MCP_TOKEN", token)
+    monkeypatch.setattr(watcher_tool, "_config", dict)
+    monkeypatch.setattr(watcher_tool, "INSPECT_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(watch, "download_watch_frame",
+                        lambda frame_id, **kw: _REAL_DOWNLOAD(frame_id, transport=transport, **kw))
+    return watcher_tool
+
+
+def test_watcher_inspect_downloads_frame_by_id_to_scratch(tmp_path, monkeypatch):
+    """inspect 传裸 frame_id：带 Bearer 拉原图，写入 scratch/watch_frame_<id>.jpg 并返回 path/bytes。"""
+    seen: list[dict] = []
+    transport = httpx.MockTransport(_frame_handler(seen=seen))
+    watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=transport, base_url=_BASE_URL)
+
+    result = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=_FRAME_ID))
+
+    path = tmp_path / "scratch" / f"watch_frame_{_FRAME_ID}.jpg"
+    assert result == {"ok": True, "action": "inspect", "kind": "tohka", "frame_id": _FRAME_ID,
+                      "path": str(path), "bytes": len(_JPEG)}
+    assert path.read_bytes() == _JPEG, "原图必须完整落盘"
+    assert seen == [{"path": f"/api/watch/frame/{_FRAME_ID}", "auth": f"Bearer {_TOKEN}"}]
+    assert _TOKEN not in json.dumps(result), "返回结果绝不泄露 token"
+
+
+def test_watcher_inspect_accepts_full_inspect_api_url_and_derives_origin(tmp_path, monkeypatch):
+    """inspect 传完整 inspect_api URL：自动拆出 frame_id，未配 TOHKA_SERVER_URL 时用 URL 自带的 origin。"""
+    seen: list[dict] = []
+    transport = httpx.MockTransport(_frame_handler(seen=seen))
+    watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=transport, base_url="")
+    url = f"http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}"
+
+    result = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=url))
+
+    assert result["ok"] is True and result["frame_id"] == _FRAME_ID
+    assert (tmp_path / "scratch" / f"watch_frame_{_FRAME_ID}.jpg").read_bytes() == _JPEG
+    assert seen == [{"path": f"/api/watch/frame/{_FRAME_ID}", "auth": f"Bearer {_TOKEN}"}]
+
+
+def test_watcher_inspect_reports_expired_frame_and_network_errors_without_leaking_token(tmp_path, monkeypatch):
+    """404 过期与网络异常：返回脱敏的 ok=False，不写文件，错误文本不含 token。"""
+    watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=httpx.MockTransport(_frame_handler(status=404)),
+                                base_url=_BASE_URL)
+    expired = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=_FRAME_ID))
+    assert expired["ok"] is False and "frame not found or expired" in expired["error"]
+    assert expired["kind"] == "tohka" and expired["frame_id"] == _FRAME_ID
+    assert not (tmp_path / "scratch" / f"watch_frame_{_FRAME_ID}.jpg").exists()
+    assert _TOKEN not in json.dumps(expired)
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=httpx.MockTransport(boom), base_url=_BASE_URL)
+    offline = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=_FRAME_ID))
+    assert offline["ok"] is False and "ConnectError" in offline["error"]
+    assert _TOKEN not in json.dumps(offline)
+
+
+def test_watcher_inspect_requires_target_and_only_supports_tohka(tmp_path, monkeypatch):
+    """缺 target、非法 target、非 tohka kind：都在发请求前拒绝。"""
+    watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=httpx.MockTransport(_frame_handler()),
+                                base_url=_BASE_URL)
+    missing = json.loads(watcher_tool.watcher(action="inspect", kind="tohka"))
+    assert missing["ok"] is False and "needs target" in missing["error"]
+    bad = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target="../etc/passwd"))
+    assert bad["ok"] is False and "frame_id" in bad["error"]
+    wrong_kind = json.loads(watcher_tool.watcher(action="inspect", kind="qq", target=_FRAME_ID))
+    assert wrong_kind["ok"] is False and "Only the 'tohka'" in wrong_kind["error"]
+    assert not (tmp_path / "scratch").exists(), "被拒绝的调用不应创建目录或写文件"
