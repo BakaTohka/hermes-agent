@@ -214,20 +214,27 @@ def _daemon(tmp_path, events, decide, adapter=None) -> tuple[WatcherDaemon, _Fak
 
 
 @pytest.mark.asyncio
-async def test_reflex_events_are_answered_on_the_channel_and_never_spooled(tmp_path):
+async def test_pet_reflex_answers_on_the_channel_and_user_voice_goes_to_main_session(tmp_path):
+    seen: list[dict] = []
+
     def decide(event, recent):
+        seen.append(event)
         return {"route": "reflex", "reply": {"ja": "なんだ？", "zh": "怎么了？"}}
 
     daemon, adapter = _daemon(tmp_path, [{"source": "pet", "text": ""}, {"source": "user", "text": "你好"}], decide)
     assert await daemon.handle({"source": "pet", "text": "", "meta": {}}) == "reflex"
-    assert await daemon.handle({"source": "user", "text": "你好"}) == "reflex"
-    assert [reply["ja"] for reply, _ in adapter.presented] == ["なんだ？", "なんだ？"]
-    assert [pet for _, pet in adapter.presented] == [True, False]
-    assert not (tmp_path / "events.jsonl").exists(), "nothing wakes the main session"
-    assert daemon.counters == {"reflex": 2, "escalate": 0, "failed": 0, "ignored": 0}
+    assert await daemon.handle({"source": "user", "text": "你好"}) == "escalate"
+    assert [e["source"] for e in seen] == ["pet"], "user 语音直通主会话，不经过 reflex 小模型"
+    assert [reply["ja"] for reply, _ in adapter.presented] == ["なんだ？"]
+    assert [pet for _, pet in adapter.presented] == [True]
+    records, _ = spool.read_events(tmp_path / "events.jsonl", 0)
+    assert len(records) == 1
+    assert (records[0]["intent"], records[0]["context"], records[0]["cue"], records[0]["raw"]) == (
+        "", "", "", "你好")
+    assert daemon.counters == {"reflex": 1, "escalate": 1, "failed": 0, "ignored": 0}
     assert [(r["source"], r["text"], r["zh"]) for r in daemon._history["tohka"]] == [
-        ("user", "你好", "reflex"), ("tohka", "なんだ？", "怎么了？")], (
-        "the daemon remembers only what just happened: what was said and how it was handled, what was answered")
+        ("user", "你好", "escalate")], (
+        "the daemon remembers what was said and how it was handled; pet touches stay out of history")
 
 
 @pytest.mark.asyncio
@@ -237,7 +244,7 @@ async def test_brain_events_become_one_spool_line(tmp_path):
                 "cue": "gaze camera"}
 
     daemon, adapter = _daemon(tmp_path, [], decide)
-    assert await daemon.handle({"source": "user", "text": "明天天气？"}) == "escalate"
+    assert await daemon.handle({"source": "chat", "text": "明天天气？"}) == "escalate"
     records, _ = spool.read_events(tmp_path / "events.jsonl", 0)
     assert len(records) == 1
     # 有 raw 原文时不再带 context 复述（原话只在 raw 出现一次），只留极短 intent + cue
@@ -255,11 +262,11 @@ async def test_brain_events_become_one_spool_line(tmp_path):
 @pytest.mark.asyncio
 async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path, capfd):
     def decide(event, recent):
-        if event["source"] == "user":
+        if event["source"] == "chat":
             raise RuntimeError("decider crashed")
         return {"route": "escalate", "intent": "x"}
 
-    events = [{"source": "user", "text": "spoken-words-alpha"}, {"source": "system", "text": "spoken-words-beta"}]
+    events = [{"source": "chat", "text": "spoken-words-alpha"}, {"source": "system", "text": "spoken-words-beta"}]
     daemon, _ = _daemon(tmp_path, events, decide)
     assert await daemon.handle(events[0]) == "failed"
     assert await daemon.handle(events[1]) == "escalate"
@@ -275,7 +282,7 @@ async def test_a_failing_event_or_decision_never_ends_the_daemon(tmp_path, capfd
     assert await daemon2.handle({"source": "pet"}) == "failed"
     # daemon.log (stderr) names the source, the outcome and the error type, never what was said.
     log = capfd.readouterr().err
-    assert "source=user outcome=failed" in log and "error=RuntimeError" in log
+    assert "source=chat outcome=failed" in log and "error=RuntimeError" in log
     assert "source=system outcome=escalate" in log and "source=pet outcome=failed" in log
     assert "spoken-words" not in log and "channel down" not in log
 
@@ -290,7 +297,7 @@ async def test_turns_answered_locally_never_wake_the_main_session(tmp_path):
 
     daemon, adapter = _daemon(tmp_path, [], decide)
     for n in range(8):  # far past the sync threshold the daemon used to have
-        assert await daemon.handle({"source": "user", "text": ["嗯", "喂喂", "在吗"][n % 3]}) == "reflex"
+        assert await daemon.handle({"source": "pet", "text": ""}) == "reflex"
     assert len(adapter.presented) == 8
     assert not (tmp_path / "events.jsonl").exists(), "no summary line, however many turns were answered here"
     assert set(daemon.counters) == {"reflex", "escalate", "failed", "ignored"}
@@ -401,8 +408,8 @@ def test_daemon_subprocess_answers_locally_reports_the_rest_and_stops_on_sigterm
 
         backend.inject("user", "帮我查一下明天的天气")
         records = _wait_for(home, lambda d: spool.read_events(d / "events.jsonl", 0)[0])
-        assert len(records) == 1 and "小模型不可用" in records[0]["intent"]
-        assert records[0]["context"] == "", "有 raw 时不再复述 context"
+        assert len(records) == 1 and records[0]["intent"] == ""
+        assert records[0]["context"] == "" and records[0]["cue"] == "", "user 语音直通不经过小模型，intent 留空"
         assert records[0]["raw"] == "帮我查一下明天的天气", "the line itself reaches the main session unsummarized"
         assert "帮我查一下明天的天气" not in " ".join(m.get("text", "") for m in backend.actions("speak_chunk")), (
             "the listener's request is not answered by a daemon with no brain")
@@ -463,7 +470,7 @@ async def test_group_messages_are_logged_line_by_line_for_the_daily_summary(tmp_
     # 以下事件都不是群消息：私信、tohka 频道、十香自己在群里的发言，都不进群聊日志。
     private = {"source": "chat", "text": "私信", "meta": {"channel": "qq_private", "user_id": 9, "sender_name": "小红"}}
     assert await daemon.handle(private) == "ignored"
-    assert await daemon.handle({"source": "user", "text": "本地语音"}) == "ignored"
+    assert await daemon.handle({"source": "user", "text": "本地语音"}) == "escalate"
     self_echo = {"source": "self", "text": "十香的话", "meta": {"channel": "qq_group", "group_id": "784216851",
                                                               "user_id": 1, "sender_name": "十香"}}
     assert await daemon.handle(self_echo) == "self"

@@ -18,6 +18,8 @@ is a SIGTERM from ``watcher_tool``; the daemon then writes ``state: stopped`` an
 取事件（阻塞等待，零 token）-> 交给 ``reflex.decide`` 路由（至多一次无状态小模型调用）->
 反射层应答直接在频道呈现，或把需要主会话记忆的事件写一行到 ``spool``，由 gateway 唤醒主会话；
 每条上报都附上用户说出口的原文（``raw``）。本地应答过的回合只留在频道上，不攒摘要、不周期补报。
+例外：tohka 频道的用户语音/说话事件（``source == "user"``）跳过 ``reflex.decide``，直接把原文写
+spool 唤醒主会话（省掉小模型延迟与超时）；摸头/戳一戳等 ``source == "pet"`` 互动仍走反射层。
 近期对话历史按会话隔离（``qq_group:<群号>`` / ``qq_private:<QQ号>`` / ``tohka``），每个会话各留最近几条。
 QQ 群会话改用独立的多轮 ``messages`` 列表（``self._messages``，最近 ``GROUP_MESSAGES_LIMIT`` 条消息以内）：
 每条群消息是一条精简 JSON 的 ``user`` 消息，十香自己发出的话是 ``{"type":"self_sent",...}`` 的 ``user`` 消息
@@ -731,6 +733,8 @@ class WatcherDaemon:
           QQ 私聊与 tohka 频道不攒批，保持实时；
         - 仅当 route == "reflex" 且 reply 是 dict 时才在频道呈现（来源为 pet 时附带宠物视角），
           route == "ignore" 时静默丢弃（如 QQ 群友之间的闲聊），其余一律写入 spool 上报主会话；
+        - tohka 频道的用户语音/说话事件（source == "user"）直接跳过 decide，原文写 spool 唤醒主会话，
+          intent 留空以便渲染为干净的 ``<tohka_event><raw>...</raw></tohka_event>``；pet 仍走反射层；
         - 来源为 self（十香自己发出的消息）时只记进历史，绝不调用 decide，免得自己回复自己；群里还有攒着
           的消息时先冲刷它们，保证十香的话排在这些群消息之后；
         - 来源为 error 的上报要撤下“思考中”姿势，因为频道上没有人会去应答一条错误；
@@ -784,44 +788,54 @@ class WatcherDaemon:
         try:
             # 十香刚通过主会话发出去的话先补进历史（回显没到也不会缺上下文），再交给小模型判定。
             self._sync_self_messages()
-            if is_group:
-                # 非 user/chat 的群会话事件（异常兜底）：照旧作为一条 user JSON 入栈再判定。
-                self._messages_append(key, "user", self._reflex.group_turn_json(event))
-                history = list(self._messages.get(key, [])[:-1])
-                choice = await asyncio.to_thread(self._decide_fn, event, history)
-                self._append_group_assistant(key, choice)
-            else:
-                choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
-            if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
-                reply = choice["reply"]
-                await self.adapter.present(reply, pet=source == "pet")
-                self.counters["reflex"] += 1
-                outcome = "reflex"
-            elif choice.get("route") == "ignore":
-                # 反射层判定这条事件无需任何人处理（如 QQ 群友之间的闲聊）：不在频道应答，也不唤醒主会话。
-                self.counters["ignored"] += 1
-                outcome = "ignored"
-            else:
-                # raw：用户说出口的原文，原样随上报送达。pet / idle / error / system 这类没有“用户原话”的事件留空。
-                # 长度上限由 spool 的 LIMITS 把关（远高于一句话的长度）。
-                raw = str(event.get("text") or "") if source in ("user", "chat") else ""
-                # 精简载荷：有 raw 原文时不再带 context 复述（原话只在 raw 出现一次），
-                # 只保留极短 intent（情绪/意图）与可选 cue；没有 raw 的事件才保留模型给的提示。
-                report = {
-                    "intent": choice.get("intent") or f"{source} event",
-                    "context": "" if raw else str(choice.get("context") or ""),
-                    "cue": choice.get("cue") or "",
-                    "raw": raw}
-                # QQ 群聊/私聊上报附带该会话最近 5 条原始消息（私聊把当前这条尚未入历史的消息补在最后）。
-                if self._is_qq_key(key):
-                    recent = self._recent_lines(key, current=event if source in ("user", "chat") else None)
-                    if recent:
-                        report["recent"] = recent
+            if self.kind == "tohka" and source == "user":
+                # 用户语音/说话事件直通主会话：跳过 reflex 小模型（省 4~9 秒延迟与 8 秒超时），
+                # 原文写 spool 唤醒主会话。intent 留空，渲染为干净的 <tohka_event><raw>...</raw></tohka_event>。
+                # pet（摸头/戳一戳等）不进此分支，仍走下面的反射层即时应答，不占主会话 token。
+                report = {"intent": "", "context": "", "cue": "",
+                          "raw": str(event.get("text") or "")}
                 self._spool.append_event(self.directory, report)
                 self.counters["escalate"] += 1
-                if source == "error":  # nobody answers an error on the channel: no thinking pose
-                    await self.adapter.hold(False)
                 outcome = "escalate"
+            else:
+                if is_group:
+                    # 非 user/chat 的群会话事件（异常兜底）：照旧作为一条 user JSON 入栈再判定。
+                    self._messages_append(key, "user", self._reflex.group_turn_json(event))
+                    history = list(self._messages.get(key, [])[:-1])
+                    choice = await asyncio.to_thread(self._decide_fn, event, history)
+                    self._append_group_assistant(key, choice)
+                else:
+                    choice = await asyncio.to_thread(self._decide_fn, event, list(self._history.get(key, [])))
+                if choice.get("route") == "reflex" and isinstance(choice.get("reply"), dict):
+                    reply = choice["reply"]
+                    await self.adapter.present(reply, pet=source == "pet")
+                    self.counters["reflex"] += 1
+                    outcome = "reflex"
+                elif choice.get("route") == "ignore":
+                    # 反射层判定这条事件无需任何人处理（如 QQ 群友之间的闲聊）：不在频道应答，也不唤醒主会话。
+                    self.counters["ignored"] += 1
+                    outcome = "ignored"
+                else:
+                    # raw：用户说出口的原文，原样随上报送达。pet / idle / error / system 这类没有“用户原话”的事件留空。
+                    # 长度上限由 spool 的 LIMITS 把关（远高于一句话的长度）。
+                    raw = str(event.get("text") or "") if source in ("user", "chat") else ""
+                    # 精简载荷：有 raw 原文时不再带 context 复述（原话只在 raw 出现一次），
+                    # 只保留极短 intent（情绪/意图）与可选 cue；没有 raw 的事件才保留模型给的提示。
+                    report = {
+                        "intent": choice.get("intent") or f"{source} event",
+                        "context": "" if raw else str(choice.get("context") or ""),
+                        "cue": choice.get("cue") or "",
+                        "raw": raw}
+                    # QQ 群聊/私聊上报附带该会话最近 5 条原始消息（私聊把当前这条尚未入历史的消息补在最后）。
+                    if self._is_qq_key(key):
+                        recent = self._recent_lines(key, current=event if source in ("user", "chat") else None)
+                        if recent:
+                            report["recent"] = recent
+                    self._spool.append_event(self.directory, report)
+                    self.counters["escalate"] += 1
+                    if source == "error":  # nobody answers an error on the channel: no thinking pose
+                        await self.adapter.hold(False)
+                    outcome = "escalate"
             self.last_error = None
         except Exception as exc:
             self.counters["failed"] += 1
