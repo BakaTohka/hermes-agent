@@ -63,14 +63,45 @@ def _local_tag(tag: Any) -> str:
     return str(tag or "").split("}", 1)[-1].strip().lower()
 
 
-def _hint_text(frame_id: str) -> str:
-    """生成写入 XML 的简短操作提示：按需拉原图、桌宠搭话、Telegram 静默。
+def _server_base_url(explicit: str = "") -> str:
+    """解析 Tohka 后端基地址（去掉末尾 ``/``）：显式参数 → ``TOHKA_SERVER_URL`` → ``TOHKA_MCP_URL``。
 
-    中文：没有 frame_id 时保留字面模板 ``{frame_id}``，让主会话知道可以按 id 回调拉图。
+    中文：daemon 会把适配器的 server_url 作为 explicit 传入；单独调用 normalize/build_report 时
+    退回环境变量，都没有则返回空串（此时 <inspect_api> 只能保留相对路径）。
     """
-    target = frame_id or "{frame_id}"
-    return (f"如需细看原图可回调 GET /api/watch/frame/{target}；"
-            "在桌宠上用 tohka_speak 搭话，并在 Telegram 回复 [SILENT]。")
+    base = str(explicit or os.environ.get("TOHKA_SERVER_URL") or "").strip().rstrip("/")
+    if base:
+        return base
+    mcp = str(os.environ.get("TOHKA_MCP_URL") or "").strip()
+    if mcp:
+        # 延迟导入，避免与 tohka 适配器模块产生加载期循环依赖
+        from tools.watchers.tohka import server_url_from_mcp
+        return server_url_from_mcp(mcp).rstrip("/")
+    return ""
+
+
+def _frame_url(frame_id: str, base_url: str = "") -> str:
+    """把 frame_id 拼成可访问的原图地址：有基地址时补全为完整 URL，否则退回相对路径。
+
+    中文：frame_id 非法或缺失时返回空串（绝不产出带 ``{frame_id}`` 占位符的地址）。
+    """
+    frame = str(frame_id or "").strip()
+    if not _FRAME_ID_RE.fullmatch(frame):
+        return ""
+    base = _server_base_url(base_url)
+    path = FRAME_PATH + quote(frame, safe="")
+    return base + path if base else path
+
+
+def _hint_text(frame_id: str = "", base_url: str = "") -> str:
+    """生成写入 XML 的简短操作提示：按需拉原图、桌宠搭话、Telegram 静默（单句，不重复画面）。
+
+    中文：拿不到可用原图地址（frame_id 缺失）时不写拉图提示，也不留 ``{frame_id}`` 占位符。
+    """
+    url = _frame_url(frame_id, base_url)
+    if url:
+        return f"细看原图 GET {url}；桌宠 tohka_speak 搭话，Telegram 回 [SILENT]。"
+    return "桌宠 tohka_speak 搭话，Telegram 回 [SILENT]。"
 
 
 def fetch_watch_frame(frame_id: str, *, server_url: str = "", token: str = "",
@@ -140,12 +171,14 @@ def _child_text(root: ET.Element, names: tuple[str, ...]) -> str:
 
 def _build_compact_xml(frame_id: str, trigger: str, change: str, desc: str, cue: str,
                        error: str, raw_text: str, degraded: bool,
-                       base_attrs: Mapping[str, str] | None = None) -> str:
+                       base_attrs: Mapping[str, str] | None = None,
+                       base_url: str = "") -> str:
     """用已知字段重建一份紧凑且合法的 ``<watch_event>``（用于旧版文本或超长事件）。
 
     中文：所有文本都经 ElementTree 转义写入，保证结果一定可解析；``<scene>`` 是画面主字段，
     任何情况下都优先保留（超长时截断而不是删除），其次保留 ``<cue>``、``<error>``、
     ``<inspect_api>`` 与 ``<hint>``，确保主会话不会拿到只剩 ``<hint>`` 的空壳事件。
+    ``<inspect_api>`` 用 ``_frame_url`` 生成完整 URL（无 frame_id 时不写该节点）。
     """
     # 复制上游属性（worth / captured_at 等），但用提取出的规范值覆盖关键字段
     attrs: dict[str, str] = {}
@@ -169,8 +202,10 @@ def _build_compact_xml(frame_id: str, trigger: str, change: str, desc: str, cue:
         ET.SubElement(root, "raw").text = raw_text
     if error:
         ET.SubElement(root, "error").text = error
-    ET.SubElement(root, "inspect_api").text = f"/api/watch/frame/{frame_id}" if frame_id else "/api/watch/frame/{frame_id}"
-    ET.SubElement(root, "hint").text = _hint_text(frame_id)
+    url = _frame_url(frame_id, base_url)
+    if url:
+        ET.SubElement(root, "inspect_api").text = url
+    ET.SubElement(root, "hint").text = _hint_text(frame_id, base_url)
     xml = ET.tostring(root, encoding="unicode")
     if len(xml) <= MAX_EVENT_CHARS:
         return xml
@@ -200,9 +235,72 @@ _TEXT_LIMITS = {
 }
 
 
+def _compact_xml(root: ET.Element) -> None:
+    """原地压缩 XML 树：去掉缩进换行与首尾空白，多个 ``<hint>`` 只留第一个，清掉空节点。
+
+    中文：上游 XML 常带多行缩进，``ET.tostring`` 会原样保留这些空白，既占 token 又显杂乱；
+    这里统一清成单行紧凑结构。``<scene>`` 即使暂时为空也保留，避免画面节点被误删。
+    """
+    for elem in root.iter():
+        if elem.text is not None:
+            elem.text = elem.text.strip() or None
+        if elem.tail is not None:
+            elem.tail = elem.tail.strip() or None
+    seen_hint = False
+    for child in list(root):
+        name = _local_tag(child.tag)
+        if name == "hint":
+            if seen_hint:
+                root.remove(child)
+                continue
+            seen_hint = True
+        elif name != "scene" and len(child) == 0 and not (child.text or "").strip():
+            root.remove(child)
+
+
+def _set_hint(root: ET.Element, frame_id: str, base_url: str = "") -> None:
+    """确保 XML 里有且只有一个 ``<hint>``，并写入最新的简短提示语。"""
+    hint = None
+    for child in list(root):
+        if _local_tag(child.tag) == "hint":
+            if hint is None:
+                hint = child
+            else:
+                root.remove(child)
+    if hint is None:
+        hint = ET.SubElement(root, "hint")
+    hint.text = _hint_text(frame_id, base_url)
+
+
+def _fix_inspect_api(root: ET.Element, frame_id: str, base_url: str = "") -> None:
+    """把 ``<inspect_api>`` 规范成完整可访问 URL，并消除未替换的 ``{frame_id}`` 占位符。
+
+    中文：优先保留上游给出的绝对地址（http/https 且无占位符）；否则用 ``_frame_url`` 按
+    frame_id + 基地址重算。frame_id 缺失时删除该节点，绝不把半截相对路径或占位符交给主会话。
+    """
+    nodes = [child for child in list(root) if _local_tag(child.tag) == "inspect_api"]
+    for extra in nodes[1:]:
+        root.remove(extra)
+    node = nodes[0] if nodes else None
+    existing = "".join(node.itertext()).strip() if node is not None else ""
+    if frame_id:
+        existing = existing.replace("{frame_id}", frame_id)
+    if node is not None and existing.startswith(("http://", "https://")) and "{" not in existing:
+        node.text = existing
+        return
+    url = _frame_url(frame_id, base_url)
+    if not url:
+        if node is not None:
+            root.remove(node)
+        return
+    if node is None:
+        node = ET.SubElement(root, "inspect_api")
+    node.text = url
+
+
 def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str, change: str,
                    desc: str, cue: str, error: str, raw_text: str,
-                   degraded: bool) -> str:
+                   degraded: bool, base_url: str = "") -> str:
     """把已解析/构造的 ``<watch_event>`` 压进 MAX_EVENT_CHARS，且绝不无声丢掉 ``<scene>``。
 
     中文：按优先级逐级裁剪，避免旧实现“直接重建只带 desc/cue 的紧凑 XML”把
@@ -244,24 +342,28 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str, change: str
 
     # 4) 仍超长：紧凑重建（scene 优先保留）
     return _build_compact_xml(frame_id, trigger, change, desc, cue, error, raw_text,
-                              degraded=degraded, base_attrs=dict(root.attrib))
+                              degraded=degraded, base_attrs=dict(root.attrib),
+                              base_url=base_url)
 
 
-def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> dict[str, Any]:
     """把一条 ``source="watch"`` 事件规范成合法的 ``<watch_event>`` XML 与提取字段。
 
     中文：返回值字段：
-    - ``xml``：最终上报的 XML 字符串（已含 ``<hint>``，长度受 MAX_EVENT_CHARS 约束）；
+    - ``xml``：最终上报的 XML 字符串（已含 ``<hint>`` 与完整 ``<inspect_api>``，长度受
+      MAX_EVENT_CHARS 约束）；
     - ``frame_id`` / ``trigger`` / ``desc`` / ``cue`` / ``error``：供上报记录与近期背景历史使用；
     - ``passthrough``：上游文本本身就是合法 ``<watch_event>`` XML 时为 True；
     - ``degraded``：走了旧版文本 / 异常兜底包装时为 True。
 
     流程：
     1. 从事件文本中截出 ``<watch_event ...>...</watch_event>`` 并解析；解析成功则保留其
-       属性和子节点（透传），并补/更新一个标准 ``<hint>``；
+       属性和子节点（透传）；
     2. 解析失败（旧版纯文本、XML 未闭合、根节点不对等）则把文本安全转义后包进
-       ``<watch_event><raw>...</raw><hint>...</hint></watch_event>``；
-    3. 结果超过 MAX_EVENT_CHARS 时按优先级裁剪（先删辅助节点、再截断文本、最后紧凑重建），
+       ``<watch_event><raw>...</raw></watch_event>``；
+    3. 统一后处理：更新唯一 ``<hint>``、把 ``<inspect_api>`` 补全为完整 URL（消除占位符）、
+       压缩空白成单行；
+    4. 结果超过 MAX_EVENT_CHARS 时按优先级裁剪（先删辅助节点、再截断文本、最后紧凑重建），
        ``<scene>`` 画面始终保留，避免被 spool 截断成半截非法 XML 或无声丢失。
     """
     raw_meta = event.get("meta")
@@ -298,7 +400,6 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
             attrs["change"] = change
         root = ET.Element("watch_event", attrs)
         ET.SubElement(root, "raw").text = legacy_text
-        ET.SubElement(root, "hint").text = _hint_text(frame_id)
     else:
         # 上游已给出结构化 XML：属性/子节点缺省时用 meta 与文本兜底补齐提取字段。
         frame_id = frame_id or _attr(root, "frame_id", "frameId", "id")
@@ -315,37 +416,43 @@ def normalize_watch_event(event: Mapping[str, Any]) -> dict[str, Any]:
                           CUE_LIMIT)
         error = _clean_text(_child_text(root, ("error",)) or _attr(root, "error"), ERROR_LIMIT)
         raw_text = _clean_text(_child_text(root, ("raw",)), RAW_TEXT_LIMIT)
-        hint = None
-        for child in list(root):
-            if _local_tag(child.tag) == "hint":
-                hint = child
-                break
-        if hint is None:
-            hint = ET.SubElement(root, "hint")
-        hint.text = _hint_text(frame_id)
+
+    # 统一后处理（透传与降级两条路径一致）：唯一 hint + 完整 inspect_api + 单行紧凑 XML
+    _set_hint(root, frame_id, base_url)
+    _fix_inspect_api(root, frame_id, base_url)
+    _compact_xml(root)
 
     xml = _fit_event_xml(root, frame_id=frame_id, trigger=trigger, change=change,
-                         desc=desc, cue=cue, error=error, raw_text=raw_text, degraded=degraded)
+                         desc=desc, cue=cue, error=error, raw_text=raw_text,
+                         degraded=degraded, base_url=base_url)
 
     return {"xml": xml, "frame_id": frame_id, "trigger": trigger or "auto",
             "desc": desc, "cue": cue, "error": error,
             "passthrough": passthrough, "degraded": degraded}
 
 
-def build_report(event: Mapping[str, Any]) -> dict[str, str]:
-    """把 watch 事件转成 spool 上报记录：XML 放 raw，附带简短说明与引子。
+def summarize_xml(xml: str) -> str:
+    """从已规范化的 ``<watch_event>`` XML 里抽一行简短摘要（画面 + 引子），供 daemon 记近期历史。
 
-    中文：主会话会收到 ``[WATCHER tohka]`` JSON，其中 ``raw`` 就是结构化 ``<watch_event>``
-    XML（内含 ``<hint>``：按需拉原图、桌宠 tohka_speak 搭话、Telegram 只回 [SILENT]）。
+    中文：daemon 不再拿到外层 context 字段，历史摘要直接从 raw XML 提取；无内容时返回空串。
     """
-    info = normalize_watch_event(event)
-    desc = str(info.get("desc") or "")
-    cue = str(info.get("cue") or "")
-    intent = ("陪看模式：本地 VLM 已筛选的 <watch_event> 画面事件，请阅读 raw 中的 XML 并用桌宠"
-              "自然搭话；在 Telegram 仅回复 [SILENT]")
-    if desc or cue:
-        context = f"画面：{desc}" + (f"；引子：{cue}" if cue else "")
-    else:
-        context = "本地已发来 <watch_event>，画面详情见 raw 中的 XML"
-    return {"intent": _clean_text(intent, 300), "context": _clean_text(context, 300),
-            "cue": _clean_text(cue, 120), "raw": info["xml"]}
+    root = _parse_xml(str(xml or ""))
+    if root is None:
+        return ""
+    desc = _clean_text(_child_text(root, ("scene", "desc", "description", "summary")), DESC_LIMIT)
+    cue = _clean_text(_child_text(root, ("cue", "comment", "line")), CUE_LIMIT)
+    if not desc and not cue:
+        return ""
+    return f"画面：{desc}" + (f"；引子：{cue}" if cue else "")
+
+
+def build_report(event: Mapping[str, Any], *, base_url: str = "") -> dict[str, str]:
+    """把 watch 事件转成 spool 上报记录：只留极简 ``intent`` 与紧凑 ``raw`` XML，不重复画面。
+
+    中文：主会话会收到 ``[WATCHER tohka]`` JSON，其中 ``raw`` 就是单行 ``<watch_event>``
+    XML（内含 ``<scene>``、``<cue>``、完整 ``<inspect_api>`` 与一句 ``<hint>``）。画面描述与
+    引子只在 XML 里出现一次，外层不再重复 ``context``/``cue`` 字段以省 token。
+    """
+    info = normalize_watch_event(event, base_url=base_url)
+    intent = "watch: 读 raw 中 XML，在桌宠用 tohka_speak 搭话，Telegram 回 [SILENT]"
+    return {"intent": intent, "raw": info["xml"]}

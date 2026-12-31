@@ -115,10 +115,10 @@ PERSONA = (
     "filler, no kaomoji, no explanation of your own behaviour, no asking what to talk about. Japanese often "
     "ends on のだ／ぞ and opens with a sound (む、うむ、おお、なに) on about one line in three, varying it. "
     "Chinese ends on a plain verdict, with a cute particle (~、啦、喵) only now and then. "
-    # 上报主会话的 intent / context 锁定简体中文：主会话被这两行唤醒，中英混杂会让唤醒行难以卒读。
-    "When you escalate to the main session, write the intent and the context in Simplified Chinese "
+    # 上报主会话的 intent 锁定简体中文：主会话被这一行唤醒，中英混杂会让唤醒行难以卒读。
+    "When you escalate to the main session, write the intent in Simplified Chinese "
     "(简体中文) only: whole sentences in Chinese, with English words of your own, mixed-language phrases "
-    "and Japanese kept out of both. Keep a name, a term or a quoted line exactly as the listener said it. "
+    "and Japanese kept out of it. Keep a name, a term or a quoted line exactly as the listener said it. "
     "Answer with ONE JSON object and nothing else."
 )
 
@@ -772,11 +772,10 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
         return {"route": "escalate", "intent": f"{source or 'system'} 事件：{_clean(event.get('text'), 200)}",
                 "context": "", "cue": ""}
     # 状态、行程、情绪的变动直接上报，不交给小模型判定，更不会被当成寒暄在本地应答。
+    # 原话由 daemon 另附在 raw 里，这里只写一句极短提示，不再复述原话或拼长段 context。
     if is_state_change(event.get("text")):
-        return {"route": "escalate",
-                "intent": f"对方说：{_clean(event.get('text'), 200)}（状态、行程或情绪有变动）",
-                "context": "这句话像是在说对方的状态、行程或情绪有了变化，未经小模型判定，直接上报。",
-                "cue": ""}
+        return {"route": "escalate", "intent": "对方状态、行程或情绪有变动（原话见 raw）",
+                "context": "", "cue": ""}
     # 默认上报：只有毫无内容的话（语气词、杂音、单纯的“在吗”）才由反射层自己应答。
     instruction = (
         "Decide whether this line carries any content. Answer it yourself ONLY when it means nothing: "
@@ -786,25 +785,27 @@ def decide(event: dict[str, Any], recent: list[dict[str, Any]] | None = None,
         "a question, a story, a request, a feeling or a plan, first of all a change of state or schedule "
         "(leaving or coming home, sleep, a meal, feeling unwell, an appointment, someone waiting) or a "
         "shift of mood. If it escalates, reply as "
-        # 上报主会话的 intent / context 一律用简体中文（见 PERSONA），不要中英混杂。
-        '{"act": "escalate", "intent": "<one line, in Simplified Chinese (简体中文): what the listener wants or is telling>", '
-        '"context": "<one or two lines, in Simplified Chinese (简体中文): the mood and what was just said>", '
+        # 上报主会话的 intent 一律用简体中文（见 PERSONA），不要中英混杂。
+        # 原话由 daemon 另附在 raw 里，模型只写一句极短的情绪/意图，不再要求 context 复述（省输出 token）。
+        '{"act": "escalate", "intent": "<one very short line, in Simplified Chinese (简体中文): the mood or what the listener wants; do NOT quote or paraphrase their words>", '
         '"cue": "<optional: expression, gesture, gaze or camera the answer should start with, else empty>"}. '
         "If you answer it yourself, reply as " + ANSWER_SCHEMA + " When in doubt, escalate."
     )
     try:
         answer = _request(instruction, event, recent, call)
         if str(answer.get("act") or "") == "escalate" and _clean(answer.get("intent"), 300):
+            # 即使模型仍返回 context 也丢弃：原话在 raw 里，外层不再重复复述
             return {"route": "escalate", "intent": _clean(answer.get("intent"), 300),
-                    "context": _clean(answer.get("context"), 300), "cue": _clean(answer.get("cue"), 120)}
+                    "context": "", "cue": _clean(answer.get("cue"), 120)}
         reply = sanitize_reply(answer)
         if reply["ja"]:
             return {"route": "reflex", "reply": reply}
     except ReflexError:
         pass
     # The listener spoke and nobody answered: the main session must, uns summarized.
-    return {"route": "escalate", "intent": f"对方说：{_clean(event.get('text'), 200)}",
-            "context": "小模型不可用，这句话未经总结，原样上报。", "cue": ""}
+    # 原话由 daemon 附在 raw 里，这里只说明“未经总结”，不再把原话再抄一遍。
+    return {"route": "escalate", "intent": "对方说了句话（小模型不可用，原话见 raw）",
+            "context": "", "cue": ""}
 
 
 def endpoint_summary(endpoint: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -688,12 +688,15 @@ class WatcherDaemon:
         watch = self._watch_module
         source = watch.WATCH_SOURCE
         try:
-            report = watch.build_report(event)
+            # 把 tohka 后端地址传给 watch，用于把 <inspect_api> 补全为完整可访问 URL
+            base_url = str(getattr(self.adapter, "server_url", "") or "")
+            report = watch.build_report(event, base_url=base_url)
             self._spool.append_event(self.directory, report)
             self.counters["escalate"] += 1
             outcome = "escalate"
             # 背景上下文：最近一次陪看的画面摘要留在 tohka 会话历史里，后续对话的反射层能看到。
-            summary = str(report.get("context") or report.get("intent") or "")
+            # 外层 payload 已精简为 intent + raw，摘要直接从 raw XML 的 <scene>/<cue> 提取。
+            summary = watch.summarize_xml(str(report.get("raw") or "")) or str(report.get("intent") or "")
             self._history_push("tohka", {"source": source, "text": f"[陪看] {summary}"[:200],
                                          "zh": outcome, "time": ""})
             self.last_error = None
@@ -799,13 +802,14 @@ class WatcherDaemon:
                 self.counters["ignored"] += 1
                 outcome = "ignored"
             else:
-                # raw：用户说出口的原文，原样随上报送达。intent / context 是小模型的转述，可能走样或
-                # 漏掉细节，所以原话必须另附；pet / idle / error / system 这类没有“用户原话”的事件留空。
+                # raw：用户说出口的原文，原样随上报送达。pet / idle / error / system 这类没有“用户原话”的事件留空。
                 # 长度上限由 spool 的 LIMITS 把关（远高于一句话的长度）。
                 raw = str(event.get("text") or "") if source in ("user", "chat") else ""
+                # 精简载荷：有 raw 原文时不再带 context 复述（原话只在 raw 出现一次），
+                # 只保留极短 intent（情绪/意图）与可选 cue；没有 raw 的事件才保留模型给的提示。
                 report = {
                     "intent": choice.get("intent") or f"{source} event",
-                    "context": choice.get("context") or "",
+                    "context": "" if raw else str(choice.get("context") or ""),
                     "cue": choice.get("cue") or "",
                     "raw": raw}
                 # QQ 群聊/私聊上报附带该会话最近 5 条原始消息（私聊把当前这条尚未入历史的消息补在最后）。

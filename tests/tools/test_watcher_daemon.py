@@ -240,8 +240,9 @@ async def test_brain_events_become_one_spool_line(tmp_path):
     assert await daemon.handle({"source": "user", "text": "明天天气？"}) == "escalate"
     records, _ = spool.read_events(tmp_path / "events.jsonl", 0)
     assert len(records) == 1
+    # 有 raw 原文时不再带 context 复述（原话只在 raw 出现一次），只留极短 intent + cue
     assert (records[0]["intent"], records[0]["context"], records[0]["cue"]) == (
-        "asks for tomorrow's weather", "just greeted", "gaze camera")
+        "asks for tomorrow's weather", "", "gaze camera")
     assert adapter.presented == [], "a line with content is never answered by the daemon itself"
     assert records[0]["raw"] == "明天天气？", "what the listener said travels word for word, next to the summary"
     await daemon.handle({"source": "error", "text": "unauthorized_4401"})
@@ -400,7 +401,8 @@ def test_daemon_subprocess_answers_locally_reports_the_rest_and_stops_on_sigterm
 
         backend.inject("user", "帮我查一下明天的天气")
         records = _wait_for(home, lambda d: spool.read_events(d / "events.jsonl", 0)[0])
-        assert len(records) == 1 and "帮我查一下明天的天气" in records[0]["intent"]
+        assert len(records) == 1 and "小模型不可用" in records[0]["intent"]
+        assert records[0]["context"] == "", "有 raw 时不再复述 context"
         assert records[0]["raw"] == "帮我查一下明天的天气", "the line itself reaches the main session unsummarized"
         assert "帮我查一下明天的天气" not in " ".join(m.get("text", "") for m in backend.actions("speak_chunk")), (
             "the listener's request is not answered by a daemon with no brain")

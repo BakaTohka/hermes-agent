@@ -84,18 +84,21 @@ def test_rule_based_lines_never_use_a_master_style_address():
 
 
 def test_user_event_the_filter_hands_over_is_already_summarized():
-    calls = _Calls({"act": "escalate", "intent": "asks what was discussed yesterday", "context": "casual, just greeted",
+    """上报载荷精简：只留极短 intent 与可选 cue，模型多给的 context 复述一律丢弃（原话在 raw）。"""
+    calls = _Calls({"act": "escalate", "intent": "问昨天聊到哪了", "context": "casual, just greeted",
                     "cue": "gaze camera"})
     choice = reflex.decide(_event("user", "昨天我们聊到哪了？"), [], complete=calls)
-    assert choice == {"route": "escalate", "intent": "asks what was discussed yesterday", "context": "casual, just greeted",
+    assert choice == {"route": "escalate", "intent": "问昨天聊到哪了", "context": "",
                       "cue": "gaze camera"}
+    assert "昨天我们聊到哪了" not in choice["intent"], "原话只在 raw 出现，不在 intent 里重复"
 
 
 def test_user_event_is_never_answered_on_a_failed_call():
     for failing in (_Calls(error=reflex.ReflexError("timeout")), _Calls({"act": "escalate", "intent": ""})):
         choice = reflex.decide(_event("user", "帮我查一下明天的天气"), [], complete=failing)
         assert choice["route"] == "escalate"
-        assert "帮我查一下明天的天气" in json.dumps(choice, ensure_ascii=False), "what was said is not lost"
+        assert choice["intent"] == "对方说了句话（小模型不可用，原话见 raw）", "极短提示，原话由 daemon 的 raw 带上"
+        assert choice["context"] == ""
 
 
 @pytest.mark.parametrize("text", [
@@ -107,7 +110,8 @@ def test_a_change_of_state_plan_or_mood_is_reported_without_a_reflex_call(text):
     choice = reflex.decide(_event("user", text), [], complete=calls)
     assert choice["route"] == "escalate" and calls.requests == [], (
         "leaving, coming home, sleep, a meal, feeling unwell, an appointment or a mood never stays on the channel")
-    assert text in choice["intent"], "the main session gets the line itself, not a paraphrase of it"
+    assert "变动" in choice["intent"] and choice["context"] == "", "只写一句极短提示，原话由 raw 带上"
+    assert text not in choice["intent"], "原话不在 intent 里重复（raw 已有）"
 
 
 @pytest.mark.parametrize("text", ["早上好", "吃了吗", "在吗", "哈哈哈", "喂喂"])
@@ -124,14 +128,16 @@ def test_the_filter_is_told_to_keep_only_lines_that_mean_nothing():
 
 
 def test_the_filter_is_told_to_report_to_the_main_session_in_simplified_chinese():
-    """上报主会话的 intent / context 锁定简体中文：系统提示与当次指令里都要写明，不能中英混杂。"""
+    """上报主会话的 intent 锁定简体中文；提示词不再要求 context 复述（原话在 raw）。"""
     calls = _Calls({"ja": "むう", "zh": "唔", "expr": "通常"})
     reflex.decide(_event("user", "今天写的那个函数总算跑通了"), [], complete=calls)
     system, instruction = calls.requests[0][0]["content"], calls.requests[0][-1]["content"]
     assert "Simplified Chinese" in system and "简体中文" in system
-    assert "intent and the context" in system, "the rule names the two fields the main session reads"
+    assert "write the intent in Simplified Chinese" in system
+    assert "the context" not in system, "不再提 context 字段"
     assert "Simplified Chinese (简体中文)" in instruction
-    assert instruction.count("Simplified Chinese (简体中文)") == 2, "both the intent and the context field"
+    assert instruction.count("Simplified Chinese (简体中文)") == 1, "只有 intent 一个字段"
+    assert '"context"' not in instruction, "上报格式里不再有 context 复述字段"
 
 
 def test_rule_based_reports_are_written_in_simplified_chinese():
@@ -153,12 +159,12 @@ def test_rule_based_reports_are_written_in_simplified_chinese():
     assert other["intent"].startswith("error 事件：unauthorized_4401")
 
     state = reflex.decide(_event("user", "我要出门了，朋友在等"), [], complete=_Calls(error=reflex.ReflexError("x")))
-    assert state["intent"].startswith("对方说：我要出门了，朋友在等") and "变动" in state["intent"]
-    assert "状态" in state["context"] and not re.search(r"[A-Za-z]{3,}", fixed_text(state, "我要出门了，朋友在等"))
+    assert "变动" in state["intent"] and "我要出门了" not in state["intent"], "不复述原话"
+    assert state["context"] == "" and not re.search(r"[A-Za-z]{3,}", fixed_text(state, "raw"))
 
     fallback = reflex.decide(_event("user", "帮我查一下明天的天气"), [], complete=_Calls(error=reflex.ReflexError("x")))
-    assert fallback["intent"] == "对方说：帮我查一下明天的天气"
-    assert "小模型不可用" in fallback["context"]
+    assert fallback["intent"] == "对方说了句话（小模型不可用，原话见 raw）"
+    assert fallback["context"] == "" and "小模型不可用" in fallback["intent"]
     for choice in (kill, state, fallback):
         assert "Listener said" not in json.dumps(choice, ensure_ascii=False), "旧的英文文案不再出现"
 
