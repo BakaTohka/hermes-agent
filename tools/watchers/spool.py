@@ -49,7 +49,9 @@ MAX_EVENTS_BYTES = 1_000_000
 # it is lost; the cap only bounds a runaway transcript.
 # 中文：各字段上限。intent / context / cue 是小模型的转述；raw 是用户说出口的原文，原样附上，
 # 防止转述走样或漏掉细节。一句话远短于 RAW_LIMIT，所以原话不会丢，上限只是防止超长转写撑爆一行。
-RAW_LIMIT = 1000
+# B 站陪看事件含 <bilibili> 子节点时可达 MAX_EVENT_CHARS_BILIBILI（1600），这里放宽到 2000
+# 以容纳完整 XML，避免被截断成非法 XML。
+RAW_LIMIT = 2000
 LIMITS = {"intent": 300, "context": 300, "cue": 120, "raw": RAW_LIMIT}
 # QQ 上报附带的最近原文（recent 数组）：最多 RECENT_LIMIT 条、每条 RECENT_ITEM_LIMIT 字，
 # 格式 ``HH:MM 昵称: 内容``；没有时事件里不出现该键，旧事件格式不变。

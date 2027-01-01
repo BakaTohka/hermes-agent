@@ -16,7 +16,8 @@
 
 边界：
 - XML 解析失败、字段缺失、内容过长都不抛异常：能解析就透传，不能解析就降级包装为合法 XML；
-- 事件总长限制在 spool ``raw`` 字段上限（1000）以内，超长时只保留截断后的 desc/cue 重建；
+- 事件总长受上限约束（普通事件 900 字符；含 ``<bilibili>`` 的 B 站陪看事件放宽到 1600），
+  超长时按优先级裁剪，字幕保留末尾最新台词并保留换行；
 - 日志只记状态码 / 异常类型名，不记帧字节、base64 或事件原文。
 """
 
@@ -38,8 +39,13 @@ WATCH_SOURCE = "watch"
 FRAME_PATH = "/api/watch/frame/"
 FRAME_TIMEOUT_S = 6.0
 MAX_FRAME_BYTES = 4 * 1024 * 1024
-# 上报 XML 总长上限：spool 的 raw 字段上限为 1000，留出余量避免被截断成非法 XML。
+# 上报 XML 总长上限：普通事件 900 字符（spool 的 raw 字段留出余量，避免被截断成非法 XML）。
 MAX_EVENT_CHARS = 900
+# 含 <bilibili> 的 B 站陪看事件放宽到 1600 字符：60 秒正常字幕约 600~900 字，
+# 卡在 900 会让正在播放的末尾台词被裁掉；spool 的 RAW_LIMIT 已同步放宽以容纳。
+MAX_EVENT_CHARS_BILIBILI = 1600
+# B 站陪看子节点标签名（多处引用，提前定义便于长度判定）。
+BILIBILI_TAG = "bilibili"
 # 从 XML / 旧版文本中提取的字段长度上限。
 # 上游 Tohka 的 XML 用 <scene>/<cue>/<error> 标签；同时兼容旧版 <desc>/<description>/<summary>。
 DESC_LIMIT = 200
@@ -198,10 +204,40 @@ def _child_text(root: ET.Element, names: tuple[str, ...]) -> str:
     return ""
 
 
+def _trim_tail(value: Any, limit: int) -> str:
+    """保留文本末尾 ``limit`` 个字符（字幕最新台词在末尾），保留换行并尽量从整行开头截断。
+
+    中文：与 ``_clean_text`` 不同，这里不折叠换行符——多行字幕是给模型看的时间顺序台词，
+    压成一行会丢失断句；超长时丢弃最早的行，避免把“正在播放的当前台词”截掉。
+    """
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    # 从尾部窗口的第一个换行后开始，避免从半句中间截断；没有换行（单行超长）则直接保留末尾
+    nl = tail.find("\n")
+    if nl >= 0:
+        trimmed = tail[nl + 1:].strip()
+        if trimmed:
+            return trimmed
+    return tail.strip()
+
+
+def _has_bilibili(root: ET.Element) -> bool:
+    """事件根节点下是否含 ``<bilibili>`` 子节点（决定是否放宽总长上限）。"""
+    return any(_local_tag(child.tag) == BILIBILI_TAG for child in list(root))
+
+
+def _event_char_limit(root: ET.Element) -> int:
+    """当前事件允许的最大 XML 长度：含 B 站陪看节点时放宽到 1600，否则 900。"""
+    return MAX_EVENT_CHARS_BILIBILI if _has_bilibili(root) else MAX_EVENT_CHARS
+
+
 def _trim_bilibili(root: ET.Element) -> None:
     """把 ``<bilibili>`` 的属性与 ``<subtitle>`` 截到长度上限（就地修改）。
 
     中文：仅在事件超长时调用，作为压缩手段；正常长度的事件完全不动该节点，保证原样透传。
+    字幕超长时保留末尾（最新台词）并保留换行，避免截前 200 字把当前正在播放的台词丢掉。
     """
     for child in list(root):
         if _local_tag(child.tag) != BILIBILI_TAG:
@@ -212,7 +248,7 @@ def _trim_bilibili(root: ET.Element) -> None:
                 child.attrib[key] = str(value)[:limit].rstrip()
         for sub in list(child):
             if _local_tag(sub.tag) == "subtitle":
-                sub.text = _clean_text("".join(sub.itertext()), SUBTITLE_LIMIT)
+                sub.text = _trim_tail("".join(sub.itertext()), SUBTITLE_LIMIT)
 
 
 def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
@@ -242,7 +278,8 @@ def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
     if url:
         ET.SubElement(root, "inspect_api").text = url
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    max_chars = MAX_EVENT_CHARS_BILIBILI if bilibili is not None else MAX_EVENT_CHARS
+    if len(xml) <= max_chars:
         return xml
     # 极端情况仍超长：先丢 raw/error，再按剩余预算截断 scene，scene 永不为空
     for tag in ("raw", "error"):
@@ -250,21 +287,21 @@ def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
             if _local_tag(child.tag) == tag:
                 root.remove(child)
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    if len(xml) <= max_chars:
         return xml
     scene_el = next((c for c in list(root) if _local_tag(c.tag) == "scene"), None)
     if scene_el is not None:
-        overflow = len(xml) - MAX_EVENT_CHARS
+        overflow = len(xml) - max_chars
         keep = max(1, len(scene_el.text or "") - overflow)
         scene_el.text = (scene_el.text or "")[:keep].rstrip() or "…"
     xml = ET.tostring(root, encoding="unicode")
     # 最后兜底：仍超长时先丢字幕、再丢整个 <bilibili>，保证不超 spool raw 上限被截成非法 XML
     bili_el = next((c for c in list(root) if _local_tag(c.tag) == BILIBILI_TAG), None)
-    if len(xml) > MAX_EVENT_CHARS and bili_el is not None:
+    if len(xml) > max_chars and bili_el is not None:
         for sub in [s for s in list(bili_el) if _local_tag(s.tag) == "subtitle"]:
             bili_el.remove(sub)
         xml = ET.tostring(root, encoding="unicode")
-        if len(xml) > MAX_EVENT_CHARS:
+        if len(xml) > max_chars:
             root.remove(bili_el)
             xml = ET.tostring(root, encoding="unicode")
     return xml
@@ -278,9 +315,9 @@ _AUX_TAGS = ("ui_context", "recent_background")
 _DATA_TAGS = ("scene", "cue", "inspect_api", "error", "ui_context", "recent_background", "bilibili")
 # <bilibili> 属性与 <subtitle> 的长度上限：上游字幕窗口可达 1500 字，直接透传会把整条事件
 # 撑超 MAX_EVENT_CHARS；超限时才截断（正常情况下原样保留，不做任何改写）。
-BILIBILI_TAG = "bilibili"
 _BILIBILI_ATTR_LIMITS = {"title": 80, "up": 40, "bvid": 32, "progress": 20, "state": 10}
-SUBTITLE_LIMIT = 200
+# 字幕上限放宽到 600 字：60 秒窗口的正常字幕基本能完整保留（超长时保留末尾最新台词）。
+SUBTITLE_LIMIT = 600
 # 旧版标签别名 → 规范数据标签（在压缩阶段统一改名，避免丢数据）
 _TAG_ALIASES = {
     "desc": "scene", "description": "scene", "summary": "scene",
@@ -365,7 +402,7 @@ def _fix_inspect_api(root: ET.Element, frame_id: str, base_url: str = "") -> Non
 def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
                    desc: str, cue: str, error: str, raw_text: str,
                    base_url: str = "") -> str:
-    """把已解析/构造的 ``<watch_event>`` 压进 MAX_EVENT_CHARS，且绝不无声丢掉 ``<scene>``。
+    """把已解析/构造的 ``<watch_event>`` 压进长度上限（含 bilibili 时放宽到 1600），且绝不无声丢掉 ``<scene>``。
 
     中文：按优先级逐级裁剪，避免旧实现“直接重建只带 desc/cue 的紧凑 XML”把
     ``<scene>``/``<error>``/``<inspect_api>`` 全部丢掉：
@@ -380,8 +417,9 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
     if not has_scene_node and desc:
         ET.SubElement(root, "scene").text = desc
 
+    limit = _event_char_limit(root)
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    if len(xml) <= limit:
         return xml
 
     # 1) 丢弃辅助大节点，保留画面/引子/错误等核心信息
@@ -389,13 +427,13 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
         if _local_tag(child.tag) in _AUX_TAGS:
             root.remove(child)
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    if len(xml) <= limit:
         return xml
 
     # 1.5) 只截断超长的 <bilibili> 属性/字幕（正常长度不动），避免 B 站信息撑爆上限
     _trim_bilibili(root)
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    if len(xml) <= limit:
         return xml
 
     # 2) 截断文本节点，避免单个超长 scene/raw 撑爆上限
@@ -404,7 +442,7 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
         if name in _TEXT_LIMITS:
             child.text = _clean_text("".join(child.itertext()), _TEXT_LIMITS[name])
     xml = ET.tostring(root, encoding="unicode")
-    if len(xml) <= MAX_EVENT_CHARS:
+    if len(xml) <= limit:
         return xml
 
     # 4) 仍超长：紧凑重建（scene 优先保留，<bilibili> 一并挂回）
@@ -418,7 +456,7 @@ def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> di
 
     中文：返回值字段：
     - ``xml``：最终上报的 XML 字符串（仅含数据节点与完整 ``<inspect_api>``，长度受
-      MAX_EVENT_CHARS 约束）；
+      MAX_EVENT_CHARS / MAX_EVENT_CHARS_BILIBILI 约束）；
     - ``frame_id`` / ``trigger`` / ``desc`` / ``cue`` / ``error``：供上报记录与近期背景历史使用；
     - ``passthrough``：上游文本本身就是合法 ``<watch_event>`` XML 时为 True；
     - ``degraded``：走了旧版文本 / 异常兜底包装时为 True。
@@ -430,7 +468,7 @@ def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> di
        ``<watch_event><raw>...</raw></watch_event>``；
     3. 统一后处理：剔除 ``<hint>`` 等非数据节点并归一旧标签、把 ``<inspect_api>`` 补全为
        完整 URL（消除占位符）、压缩空白成单行；
-    4. 结果超过 MAX_EVENT_CHARS 时按优先级裁剪（先删辅助节点、再截断文本、最后紧凑重建），
+    4. 结果超过长度上限时按优先级裁剪（先删辅助节点、再截断文本、最后紧凑重建），
        ``<scene>`` 画面始终保留，避免被 spool 截断成半截非法 XML 或无声丢失。
     """
     raw_meta = event.get("meta")

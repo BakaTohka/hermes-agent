@@ -9,6 +9,7 @@
 import asyncio
 import json
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 
 import httpx
 import pytest
@@ -441,17 +442,18 @@ def test_bilibili_node_is_passed_through_to_main_session():
     node2 = root2.find("bilibili")
     assert node2 is not None and node2.get("state") == "paused" and node2.find("subtitle") is None
 
-    # 超长字幕（上游上限 1500 字）：保留 <bilibili> 与属性，字幕截到上限，整条不超 spool 上限
+    # 超长字幕（上游上限 1500 字）：保留 <bilibili> 与属性，字幕截到上限，整条不超事件上限
     long_xml = (
         f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
         '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
         f"<subtitle>{'字' * 1500}</subtitle></bilibili></watch_event>"
     )
     long_info = watch.normalize_watch_event(_xml_event(long_xml), base_url=_BASE_URL)
-    assert len(long_info["xml"]) <= watch.MAX_EVENT_CHARS
+    assert len(long_info["xml"]) <= watch.MAX_EVENT_CHARS_BILIBILI
     node3 = ET.fromstring(long_info["xml"]).find("bilibili")
     assert node3 is not None and node3.get("bvid") == "BV1xx411c7mD"
-    assert len(node3.findtext("subtitle") or "") == watch.SUBTITLE_LIMIT
+    assert len(node3.findtext("subtitle") or "") <= watch.SUBTITLE_LIMIT
+    assert watch.SUBTITLE_LIMIT >= 600
 
     # 渲染层：主会话收到 "[WATCHER tohka]" 后是干净 XML，<bilibili> 子节点完整保留
     text = format_watcher_event({"kind": "tohka", "intent": "", "raw": raw})
@@ -460,6 +462,69 @@ def test_bilibili_node_is_passed_through_to_main_session():
     rendered = ET.fromstring(text.split("\n", 1)[1])
     rendered_bili = rendered.find("bilibili")
     assert rendered_bili is not None and rendered_bili.findtext("subtitle") == subtitle
+
+
+def test_bilibili_long_subtitle_keeps_tail_and_newlines():
+    """超长多行字幕保留末尾最新台词并保留换行；正常长度（60s 窗口）字幕不被裁掉。"""
+    from xml.sax.saxutils import escape
+
+    # 多行字幕：每行 16 字，共 100 行（1700 字，整条事件超过 1600 上限触发裁剪）
+    lines = [f"第{i:03d}句" + "台词内容测试" * 2 for i in range(100)]
+    subtitle = "\n".join(lines)
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        f"<subtitle>{escape(subtitle)}</subtitle></bilibili></watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml), base_url=_BASE_URL)
+    raw = info["xml"]
+    assert len(raw) <= watch.MAX_EVENT_CHARS_BILIBILI
+    node = ET.fromstring(raw).find("bilibili")
+    assert node is not None
+    kept = node.findtext("subtitle") or ""
+    assert len(kept) <= watch.SUBTITLE_LIMIT
+    assert "\n" in kept, "多行字幕必须保留换行，不能压成一行"
+    assert kept.endswith(lines[-1]), "必须保留末尾最新（正在播放）的台词"
+    assert lines[0] not in kept, "最早的行应被裁掉"
+    # 新窗口切在整行开头，不出现半句开头
+    assert kept.splitlines()[0] in lines
+
+    # 60s 正常字幕（约 830 字）完整保留，事件总长可超过旧的 900 上限（≤1600）
+    normal_lines = [f"第{i:02d}句" + "正常字幕内容" * 3 for i in range(36)]
+    normal = "\n".join(normal_lines)
+    assert 700 < len(normal) < 900
+    xml2 = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        f"<subtitle>{escape(normal)}</subtitle></bilibili></watch_event>"
+    )
+    info2 = watch.normalize_watch_event(_xml_event(xml2), base_url=_BASE_URL)
+    assert len(info2["xml"]) > watch.MAX_EVENT_CHARS
+    assert len(info2["xml"]) <= watch.MAX_EVENT_CHARS_BILIBILI
+    bili2 = ET.fromstring(info2["xml"]).find("bilibili")
+    assert bili2 is not None and bili2.findtext("subtitle") == normal
+
+
+@pytest.mark.asyncio
+async def test_bilibili_event_long_xml_survives_spool(tmp_path):
+    """含 bilibili 的 1600 字以内 XML 经 spool 落盘/读取后仍完整可解析（RAW_LIMIT 足够）。"""
+    lines = [f"第{i:03d}句" + "台词内容测试" * 2 for i in range(100)]
+    subtitle = "\n".join(lines)
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>{"屏" * 200}</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        f"<subtitle>{escape(subtitle)}</subtitle></bilibili></watch_event>"
+    )
+    daemon, _ = _daemon(tmp_path)
+    assert await daemon.handle(_xml_event(xml)) == "escalate"
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    raw = records[0]["raw"]
+    assert len(raw) > watch.MAX_EVENT_CHARS
+    assert len(raw) <= watch.MAX_EVENT_CHARS_BILIBILI
+    root = ET.fromstring(raw)
+    bili = root.find("bilibili")
+    assert bili is not None
+    assert (bili.findtext("subtitle") or "").endswith(lines[-1])
 
 
 def test_inspect_api_full_url_resolution(monkeypatch):
