@@ -464,6 +464,42 @@ def test_bilibili_node_is_passed_through_to_main_session():
     assert rendered_bili is not None and rendered_bili.findtext("subtitle") == subtitle
 
 
+def test_bilibili_desc_child_preserved_and_trimmed():
+    """<bilibili> 内的 <desc> 视频简介原样保留，不被别名改成 <scene>；超长时截到 DESC_LIMIT。"""
+    from xml.sax.saxutils import escape
+
+    # 正常长度：desc 与 subtitle 同时原样透传
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        "<desc>视频简介 &amp; 说明</desc><subtitle>台词</subtitle></bilibili></watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml), base_url=_BASE_URL)
+    root = ET.fromstring(info["xml"])
+    node = root.find("bilibili")
+    assert node is not None
+    assert node.findtext("desc") == "视频简介 & 说明"
+    assert node.findtext("subtitle") == "台词"
+    assert root.findtext("scene") == "画面"
+
+    # 超长：desc 截到 200 字（仍保留 <desc> 节点），字幕截尾，bilibili 不被丢弃
+    long_desc = "简" * 800
+    long_sub = "字" * 800
+    xml2 = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        f"<desc>{escape(long_desc)}</desc><subtitle>{escape(long_sub)}</subtitle>"
+        "</bilibili></watch_event>"
+    )
+    info2 = watch.normalize_watch_event(_xml_event(xml2), base_url=_BASE_URL)
+    assert len(info2["xml"]) <= watch.MAX_EVENT_CHARS_BILIBILI
+    node2 = ET.fromstring(info2["xml"]).find("bilibili")
+    assert node2 is not None
+    assert node2.findtext("desc") == "简" * watch.DESC_LIMIT
+    assert len(node2.findtext("desc") or "") <= 200
+    assert node2.findtext("subtitle") is not None
+
+
 def test_bilibili_long_subtitle_keeps_tail_and_newlines():
     """超长多行字幕保留末尾最新台词并保留换行；正常长度（60s 窗口）字幕不被裁掉。"""
     from xml.sax.saxutils import escape

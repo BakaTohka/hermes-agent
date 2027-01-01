@@ -234,10 +234,11 @@ def _event_char_limit(root: ET.Element) -> int:
 
 
 def _trim_bilibili(root: ET.Element) -> None:
-    """把 ``<bilibili>`` 的属性与 ``<subtitle>`` 截到长度上限（就地修改）。
+    """把 ``<bilibili>`` 的属性与 ``<desc>``/``<subtitle>`` 截到长度上限（就地修改）。
 
     中文：仅在事件超长时调用，作为压缩手段；正常长度的事件完全不动该节点，保证原样透传。
-    字幕超长时保留末尾（最新台词）并保留换行，避免截前 200 字把当前正在播放的台词丢掉。
+    ``<desc>``（视频简介）折叠空白截到 DESC_LIMIT；字幕超长时保留末尾（最新台词）并保留换行，
+    避免截前 200 字把当前正在播放的台词丢掉。
     """
     for child in list(root):
         if _local_tag(child.tag) != BILIBILI_TAG:
@@ -247,8 +248,11 @@ def _trim_bilibili(root: ET.Element) -> None:
             if limit and len(str(value)) > limit:
                 child.attrib[key] = str(value)[:limit].rstrip()
         for sub in list(child):
-            if _local_tag(sub.tag) == "subtitle":
+            tag = _local_tag(sub.tag)
+            if tag == "subtitle":
                 sub.text = _trim_tail("".join(sub.itertext()), SUBTITLE_LIMIT)
+            elif tag == "desc":
+                sub.text = _clean_text("".join(sub.itertext()), DESC_LIMIT)
 
 
 def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
@@ -295,12 +299,16 @@ def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
         keep = max(1, len(scene_el.text or "") - overflow)
         scene_el.text = (scene_el.text or "")[:keep].rstrip() or "…"
     xml = ET.tostring(root, encoding="unicode")
-    # 最后兜底：仍超长时先丢字幕、再丢整个 <bilibili>，保证不超 spool raw 上限被截成非法 XML
+    # 最后兜底：仍超长时先丢字幕、再丢简介，最后才丢整个 <bilibili>，
+    # 保证不超 spool raw 上限被截成非法 XML
     bili_el = next((c for c in list(root) if _local_tag(c.tag) == BILIBILI_TAG), None)
     if len(xml) > max_chars and bili_el is not None:
-        for sub in [s for s in list(bili_el) if _local_tag(s.tag) == "subtitle"]:
-            bili_el.remove(sub)
-        xml = ET.tostring(root, encoding="unicode")
+        for tag in ("subtitle", "desc"):
+            for sub in [s for s in list(bili_el) if _local_tag(s.tag) == tag]:
+                bili_el.remove(sub)
+            xml = ET.tostring(root, encoding="unicode")
+            if len(xml) <= max_chars:
+                break
         if len(xml) > max_chars:
             root.remove(bili_el)
             xml = ET.tostring(root, encoding="unicode")
