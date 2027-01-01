@@ -399,6 +399,69 @@ def test_build_report_is_compact_single_line_and_deduplicated():
     }
 
 
+def test_bilibili_node_is_passed_through_to_main_session():
+    """B 站陪看子节点 <bilibili>（属性 + <subtitle>）原样透传，渲染给主会话的文本里也不丢不转义。"""
+    from xml.sax.saxutils import escape
+
+    from agent.completion_notices.rendering import format_watcher_event
+
+    subtitle = "上一句台词\n当前这句台词"
+    xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}" worth="true" change="0.42">\n'
+        "  <scene>浏览器正在播放 B 站视频</scene>\n"
+        "  <cue>这句台词有意思</cue>\n"
+        '  <bilibili title="【明日方舟】新活动PV" up="鹰角网络" bvid="BV1xx411c7mD" '
+        'progress="01:23/05:00" state="playing">\n'
+        f"    <subtitle>{escape(subtitle)}</subtitle>\n"
+        "  </bilibili>\n"
+        f"  <inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>\n"
+        "</watch_event>"
+    )
+    info = watch.normalize_watch_event(_xml_event(xml), base_url=_BASE_URL)
+    assert info["passthrough"] is True and info["degraded"] is False
+    raw = info["xml"]
+    assert len(raw) <= watch.MAX_EVENT_CHARS
+    assert "<bilibili" in raw and "</subtitle>" in raw
+    root = ET.fromstring(raw)
+    node = root.find("bilibili")
+    assert node is not None, "<bilibili> 节点不能被数据白名单丢弃"
+    assert node.attrib == {"title": "【明日方舟】新活动PV", "up": "鹰角网络", "bvid": "BV1xx411c7mD",
+                           "progress": "01:23/05:00", "state": "playing"}
+    assert node.findtext("subtitle") == subtitle
+    # 中文属性与字幕原样保留：不做 HTML 实体二次转义，也不被压成一行而丢换行
+    assert 'title="【明日方舟】新活动PV"' in raw and 'state="playing"' in raw
+    assert "&amp;" not in raw and "&quot;" not in raw and "&lt;" not in raw
+    assert "上一句台词\n当前这句台词" in raw
+
+    # 无字幕时自闭合的 <bilibili ... /> 同样保留（带属性的空节点不能被当空节点删掉）
+    no_sub = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+              f'<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" '
+              f'state="paused" /></watch_event>')
+    root2 = ET.fromstring(watch.normalize_watch_event(_xml_event(no_sub), base_url=_BASE_URL)["xml"])
+    node2 = root2.find("bilibili")
+    assert node2 is not None and node2.get("state") == "paused" and node2.find("subtitle") is None
+
+    # 超长字幕（上游上限 1500 字）：保留 <bilibili> 与属性，字幕截到上限，整条不超 spool 上限
+    long_xml = (
+        f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
+        '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
+        f"<subtitle>{'字' * 1500}</subtitle></bilibili></watch_event>"
+    )
+    long_info = watch.normalize_watch_event(_xml_event(long_xml), base_url=_BASE_URL)
+    assert len(long_info["xml"]) <= watch.MAX_EVENT_CHARS
+    node3 = ET.fromstring(long_info["xml"]).find("bilibili")
+    assert node3 is not None and node3.get("bvid") == "BV1xx411c7mD"
+    assert len(node3.findtext("subtitle") or "") == watch.SUBTITLE_LIMIT
+
+    # 渲染层：主会话收到 "[WATCHER tohka]" 后是干净 XML，<bilibili> 子节点完整保留
+    text = format_watcher_event({"kind": "tohka", "intent": "", "raw": raw})
+    assert text.startswith("[WATCHER tohka]\n")
+    assert '<bilibili title="【明日方舟】新活动PV"' in text and 'bvid="BV1xx411c7mD"' in text
+    rendered = ET.fromstring(text.split("\n", 1)[1])
+    rendered_bili = rendered.find("bilibili")
+    assert rendered_bili is not None and rendered_bili.findtext("subtitle") == subtitle
+
+
 def test_inspect_api_full_url_resolution(monkeypatch):
     """inspect_api 补全：显式 base_url 优先，其次 TOHKA_SERVER_URL / TOHKA_MCP_URL，无基地址时保留相对路径。"""
     xml = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}">'

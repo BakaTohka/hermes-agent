@@ -5,7 +5,7 @@
 桌宠端本地 VLM 完成，本模块不再在 VPS 侧拉图或调用视觉模型，只做两件事：
 
 1. ``build_report(event)``：解析上游发来的 ``<watch_event ...>...</watch_event>`` XML 并原样
-   透传，只保留纯粹数据节点（scene/cue/inspect_api/error/ui_context/recent_background），
+   透传，只保留纯粹数据节点（scene/cue/inspect_api/error/ui_context/recent_background/bilibili），
    组装成 spool 上报记录唤醒主会话；上游不是合法 XML（旧版纯文本或异常）时，安全转义并包进
    ``<watch_event>``，保证主会话拿到的永远是结构清晰、可解析的 XML。
 2. ``fetch_watch_frame(frame_id)``：按需回调 ``GET /api/watch/frame/{frame_id}`` 拉取 JPEG
@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
@@ -197,14 +198,32 @@ def _child_text(root: ET.Element, names: tuple[str, ...]) -> str:
     return ""
 
 
+def _trim_bilibili(root: ET.Element) -> None:
+    """把 ``<bilibili>`` 的属性与 ``<subtitle>`` 截到长度上限（就地修改）。
+
+    中文：仅在事件超长时调用，作为压缩手段；正常长度的事件完全不动该节点，保证原样透传。
+    """
+    for child in list(root):
+        if _local_tag(child.tag) != BILIBILI_TAG:
+            continue
+        for key, value in list(child.attrib.items()):
+            limit = _BILIBILI_ATTR_LIMITS.get(_local_tag(key))
+            if limit and len(str(value)) > limit:
+                child.attrib[key] = str(value)[:limit].rstrip()
+        for sub in list(child):
+            if _local_tag(sub.tag) == "subtitle":
+                sub.text = _clean_text("".join(sub.itertext()), SUBTITLE_LIMIT)
+
+
 def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
                        error: str, raw_text: str,
-                       base_url: str = "") -> str:
+                       base_url: str = "", bilibili: ET.Element | None = None) -> str:
     """用已知字段重建一份紧凑且合法的 ``<watch_event>``（用于旧版文本或超长事件）。
 
     中文：所有文本都经 ElementTree 转义写入，保证结果一定可解析；``<scene>`` 是画面主字段，
     任何情况下都优先保留（超长时截断而不是删除），其次保留 ``<cue>``、``<error>`` 与
-    ``<inspect_api>``。不再写 ``<hint>``（与 intent / inspect_api 重复，主会话已知道操作方式）。
+    ``<inspect_api>``。``bilibili`` 传入时原样挂回（B 站陪看信息不因重建丢失）。
+    不再写 ``<hint>``（与 intent / inspect_api 重复，主会话已知道操作方式）。
     根节点属性只保留 ``trigger``（frame_id 已在完整 ``<inspect_api>`` URL 中，不再重复输出）。
     """
     root = ET.Element("watch_event", {"trigger": trigger or "auto"})
@@ -212,6 +231,9 @@ def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
         ET.SubElement(root, "scene").text = desc
     if cue:
         ET.SubElement(root, "cue").text = cue
+    if bilibili is not None:
+        # 深拷贝一份挂进新树，避免重建过程中与原树互相影响
+        root.append(copy.deepcopy(bilibili))
     if raw_text:
         ET.SubElement(root, "raw").text = raw_text
     if error:
@@ -235,13 +257,30 @@ def _build_compact_xml(frame_id: str, trigger: str, desc: str, cue: str,
         overflow = len(xml) - MAX_EVENT_CHARS
         keep = max(1, len(scene_el.text or "") - overflow)
         scene_el.text = (scene_el.text or "")[:keep].rstrip() or "…"
-    return ET.tostring(root, encoding="unicode")
+    xml = ET.tostring(root, encoding="unicode")
+    # 最后兜底：仍超长时先丢字幕、再丢整个 <bilibili>，保证不超 spool raw 上限被截成非法 XML
+    bili_el = next((c for c in list(root) if _local_tag(c.tag) == BILIBILI_TAG), None)
+    if len(xml) > MAX_EVENT_CHARS and bili_el is not None:
+        for sub in [s for s in list(bili_el) if _local_tag(s.tag) == "subtitle"]:
+            bili_el.remove(sub)
+        xml = ET.tostring(root, encoding="unicode")
+        if len(xml) > MAX_EVENT_CHARS:
+            root.remove(bili_el)
+            xml = ET.tostring(root, encoding="unicode")
+    return xml
 
 
 # 压缩时优先丢弃的“大块辅助节点”：无障碍文本与近期背景很长，但不是画面本体
 _AUX_TAGS = ("ui_context", "recent_background")
 # raw XML 中允许保留的纯粹数据节点白名单（其余如 <hint>、<raw> 一律剔除）
-_DATA_TAGS = ("scene", "cue", "inspect_api", "error", "ui_context", "recent_background")
+# bilibili：Tohka B 站陪看子节点（title/up/bvid/progress/state 属性 + 可选 <subtitle>），
+# 必须原样透传给主会话，不能被白名单误删。
+_DATA_TAGS = ("scene", "cue", "inspect_api", "error", "ui_context", "recent_background", "bilibili")
+# <bilibili> 属性与 <subtitle> 的长度上限：上游字幕窗口可达 1500 字，直接透传会把整条事件
+# 撑超 MAX_EVENT_CHARS；超限时才截断（正常情况下原样保留，不做任何改写）。
+BILIBILI_TAG = "bilibili"
+_BILIBILI_ATTR_LIMITS = {"title": 80, "up": 40, "bvid": 32, "progress": 20, "state": 10}
+SUBTITLE_LIMIT = 200
 # 旧版标签别名 → 规范数据标签（在压缩阶段统一改名，避免丢数据）
 _TAG_ALIASES = {
     "desc": "scene", "description": "scene", "summary": "scene",
@@ -288,7 +327,8 @@ def _compact_xml(root: ET.Element, trigger: str) -> None:
             continue
         if name == "scene":
             has_scene = True
-        if name != "scene" and len(child) == 0 and not (child.text or "").strip():
+        # 带属性的空元素（如无字幕时的 <bilibili title="..." ... />）是有效数据，不能当空节点删掉
+        if name != "scene" and len(child) == 0 and not (child.text or "").strip() and not child.attrib:
             root.remove(child)
     if legacy_raw and not has_scene:
         scene = ET.Element("scene")
@@ -352,6 +392,12 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
     if len(xml) <= MAX_EVENT_CHARS:
         return xml
 
+    # 1.5) 只截断超长的 <bilibili> 属性/字幕（正常长度不动），避免 B 站信息撑爆上限
+    _trim_bilibili(root)
+    xml = ET.tostring(root, encoding="unicode")
+    if len(xml) <= MAX_EVENT_CHARS:
+        return xml
+
     # 2) 截断文本节点，避免单个超长 scene/raw 撑爆上限
     for child in list(root):
         name = _local_tag(child.tag)
@@ -361,9 +407,10 @@ def _fit_event_xml(root: ET.Element, *, frame_id: str, trigger: str,
     if len(xml) <= MAX_EVENT_CHARS:
         return xml
 
-    # 4) 仍超长：紧凑重建（scene 优先保留）
+    # 4) 仍超长：紧凑重建（scene 优先保留，<bilibili> 一并挂回）
+    bilibili = next((c for c in list(root) if _local_tag(c.tag) == BILIBILI_TAG), None)
     return _build_compact_xml(frame_id, trigger, desc, cue, error, raw_text,
-                              base_url=base_url)
+                              base_url=base_url, bilibili=bilibili)
 
 
 def normalize_watch_event(event: Mapping[str, Any], *, base_url: str = "") -> dict[str, Any]:
