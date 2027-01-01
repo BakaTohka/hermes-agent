@@ -55,7 +55,7 @@ def test_the_wake_is_one_line_with_only_what_the_answer_needs():
 def test_watch_event_is_rendered_as_pure_xml_without_json_escaping():
     """陪看事件（raw 为 <watch_event> XML）注入会话时是纯 XML：intent 作根属性，无 JSON/引号转义。"""
     raw = ('<watch_event trigger="auto" frame_id="f1"><scene>游戏画面</scene>'
-           '<inspect_api>http://b/api/watch/frame/f1</inspect_api></watch_event>')
+           '<frame_id>f1</frame_id></watch_event>')
     event = _event(intent="watch: 桌宠 tohka_speak 搭话，Telegram 回 [SILENT]", context="", cue="", raw=raw)
     text = format_watcher_event(event)
     assert text.startswith("[WATCHER tohka]\n<watch_event ")
@@ -64,7 +64,7 @@ def test_watch_event_is_rendered_as_pure_xml_without_json_escaping():
     assert root.tag == "watch_event" and root.attrib["trigger"] == "auto"
     assert root.attrib["intent"] == "watch: 桌宠 tohka_speak 搭话，Telegram 回 [SILENT]"
     assert root.findtext("scene") == "游戏画面"
-    assert root.findtext("inspect_api") == "http://b/api/watch/frame/f1"
+    assert root.findtext("frame_id") == "f1" and root.find("inspect_api") is None
 
 
 def test_the_gateway_drain_keeps_a_watcher_event_and_leaves_delegations_to_their_own_watcher():

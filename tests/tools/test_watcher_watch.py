@@ -23,7 +23,7 @@ _REAL_DOWNLOAD = watch.download_watch_frame
 _JPEG = b"\xff\xd8\xff\xe0" + b"fake-jpeg-body"
 _FRAME_ID = "frame-abc123"
 _TOKEN = "watch-test-token-0000"
-# 假适配器的后端地址：<inspect_api> 应补全成这个前缀 + /api/watch/frame/{id}
+# 假适配器的后端地址：仅给 watcher(action="inspect") 拉帧用，不再写进上报 XML
 _BASE_URL = "http://backend.test"
 _FULL_FRAME_URL = f"{_BASE_URL}/api/watch/frame/{_FRAME_ID}"
 # 精简后的外层 intent：只一句话，不重复画面内容
@@ -127,14 +127,17 @@ async def test_watch_xml_is_passed_through_with_hint_and_wakes_main_session(tmp_
     assert root.tag == "watch_event"
     # 属性只保留 trigger：frame_id/worth/change/captured_at 等冗余追踪字段已去掉
     assert root.attrib == {"trigger": "auto"}
-    for attr in ("frame_id", "worth", "change", "captured_at"):
+    for attr in ("worth", "change", "captured_at"):
         assert attr not in record["raw"]
+    assert 'frame_id="' not in record["raw"], "frame_id 只作子节点输出，不再重复作属性"
     assert root.findtext("scene") == "屏幕上是游戏 BOSS 战"
     assert root.findtext("cue") == "这 BOSS 血条也太厚了吧"
     assert root.find("hint") is None, "不再输出重复的 <hint> 节点"
     assert "hint" not in record["raw"] and "tohka_speak" not in record["raw"]
-    # 原图地址补全为完整可访问 URL，且不再残留相对路径/占位符
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    # 只输出纯 <frame_id>（不带 URL 前缀），不再有 inspect_api / 占位符
+    assert root.findtext("frame_id") == _FRAME_ID
+    assert root.find("inspect_api") is None
+    assert "inspect_api" not in record["raw"] and "/api/watch/frame" not in record["raw"]
     assert "{frame_id}" not in record["raw"]
 
     # 外层载荷已精简：只有极简 intent + 紧凑 raw，不再重复 context/cue
@@ -161,11 +164,13 @@ async def test_legacy_plain_text_is_wrapped_as_valid_xml(tmp_path):
     root = ET.fromstring(records[0]["raw"])
     assert root.tag == "watch_event"
     assert root.attrib == {"trigger": "quick"}
-    assert "frame_id" not in records[0]["raw"] and "legacy" not in root.attrib
+    assert "frame_id" not in root.attrib and "legacy" not in root.attrib
     assert root.find("raw") is None, "旧版 <raw> 归一为 <scene>，不再保留非数据节点"
     assert root.findtext("scene") == text, "原文必须转义后完整保留"
     assert root.find("hint") is None
-    assert root.findtext("inspect_api") == f"{_BASE_URL}/api/watch/frame/frame-legacy01"
+    # 从旧版文本里的 /api/watch/frame/<id> 兜底提取纯 frame_id（不拼后端 URL）
+    assert root.findtext("frame_id") == "frame-legacy01"
+    assert "<frame_id>frame-legacy01</frame_id>" in records[0]["raw"]
     assert "{frame_id}" not in records[0]["raw"]
     assert adapter.holds == []
 
@@ -188,10 +193,10 @@ async def test_malformed_or_empty_event_falls_back_safely(tmp_path):
     root2 = ET.fromstring(records2[0]["raw"])
     assert root2.tag == "watch_event"
     assert "上游未提供画面文本" in (root2.findtext("scene") or "")
-    # frame_id 缺失时不写 inspect_api，也绝不残留 {frame_id} 占位符
+    # frame_id 缺失时不写 <frame_id>，也绝不残留 {frame_id} 占位符
     assert "{frame_id}" not in records2[0]["raw"]
     assert root2.find("hint") is None
-    assert root2.find("inspect_api") is None
+    assert root2.find("frame_id") is None and root2.find("inspect_api") is None
     assert adapter.holds == []
 
 
@@ -214,7 +219,7 @@ async def test_oversized_xml_is_compacted_within_spool_limit(tmp_path):
     assert len(root.findtext("scene") or "") == watch.DESC_LIMIT
     assert len(root.findtext("cue") or "") == watch.CUE_LIMIT
     assert root.find("hint") is None and root.find("desc") is None
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
 
 
 def test_xml_attribute_fallback_for_desc_and_cue():
@@ -228,7 +233,7 @@ def test_xml_attribute_fallback_for_desc_and_cue():
     root = ET.fromstring(info["xml"])
     assert root.find("hint") is None, "上游 <hint> 必须被剔除"
     assert root.findtext("scene") == "属性里的画面"
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
 
 
 def test_fetch_watch_frame_is_on_demand_and_supports_env_defaults(monkeypatch):
@@ -295,7 +300,9 @@ def test_scene_tag_is_recognized_and_not_lost_in_context():
     assert report["intent"] == _WATCH_INTENT
     assert report["raw"].count("屏幕上是游戏 BOSS 战") == 1
     assert report["raw"].count("这 BOSS 血条也太厚了吧") == 1
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    # 旧版上游的 <inspect_api> 相对路径被归一成纯 <frame_id>（不再出现 URL 路径）
+    assert root.findtext("frame_id") == _FRAME_ID and root.find("inspect_api") is None
+    assert "/api/watch/frame" not in info["xml"]
 
 
 def test_tohka_payload_with_long_ui_context_keeps_scene():
@@ -308,7 +315,7 @@ def test_tohka_payload_with_long_ui_context_keeps_scene():
         "<cue>新活动好像要开了</cue>"
         f"<recent_background>[12:00:00] [静默] 桌面静止</recent_background>"
         f"<ui_context>{'无障碍文本' * 400}</ui_context>"
-        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>"
+        f"<frame_id>{_FRAME_ID}</frame_id>"
         "</watch_event>"
     )
     info = watch.normalize_watch_event(_xml_event(xml), base_url=_BASE_URL)
@@ -320,7 +327,7 @@ def test_tohka_payload_with_long_ui_context_keeps_scene():
     assert root.find("ui_context") is None, "超长时优先丢弃大块 ui_context"
     assert root.find("recent_background") is None
     assert root.find("hint") is None
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
     report = watch.build_report(_xml_event(xml), base_url=_BASE_URL)
     assert scene in report["raw"] and "context" not in report
 
@@ -331,7 +338,7 @@ def test_quick_event_without_cue_and_long_aux_still_has_scene():
         f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="1.0">'
         "<scene>当前是代码编辑器</scene>"
         f"<ui_context>{'界面文字' * 300}</ui_context>"
-        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>"
+        f"<frame_id>{_FRAME_ID}</frame_id>"
         "</watch_event>"
     )
     info = watch.normalize_watch_event(_xml_event(xml, trigger="quick"), base_url=_BASE_URL)
@@ -341,21 +348,21 @@ def test_quick_event_without_cue_and_long_aux_still_has_scene():
     assert root.find("cue") is None
     assert root.find("error") is None
     assert root.find("hint") is None
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
 
 
-def test_compact_rebuild_keeps_scene_error_and_inspect_api():
-    """紧凑重建路径：<scene>/<error>/<inspect_api> 都在，不写 <hint>。"""
+def test_compact_rebuild_keeps_scene_error_and_frame_id():
+    """紧凑重建路径：<scene>/<error>/<frame_id> 都在（纯 id），不写 <hint>。"""
     xml = (
         f'<watch_event trigger="quick" frame_id="{_FRAME_ID}" worth="false" change="0.8">'
         f"<scene>{'甲' * 5000}</scene><cue>{'乙' * 500}</cue><error>{'丙' * 500}</error>"
-        f"<inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api></watch_event>"
+        f"<frame_id>{_FRAME_ID}</frame_id></watch_event>"
     )
     info = watch.normalize_watch_event(_xml_event(xml, trigger="quick"), base_url=_BASE_URL)
     assert len(info["xml"]) <= watch.MAX_EVENT_CHARS
     root = ET.fromstring(info["xml"])
     assert root.findtext("scene") and len(root.findtext("scene")) == watch.DESC_LIMIT
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
     assert root.find("hint") is None
     assert info["desc"] and len(info["desc"]) == watch.DESC_LIMIT
 
@@ -368,7 +375,7 @@ def test_scene_in_attribute_only_is_materialized_as_scene_child():
     root = ET.fromstring(info["xml"])
     assert root.findtext("scene") == "属性里的画面"
     assert info["desc"] == "属性里的画面"
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    assert root.findtext("frame_id") == _FRAME_ID
 
 
 def test_build_report_is_compact_single_line_and_deduplicated():
@@ -394,9 +401,11 @@ def test_build_report_is_compact_single_line_and_deduplicated():
     assert "{frame_id}" not in raw, "占位符必须全部替换"
     root = ET.fromstring(raw)
     assert root.attrib == {"trigger": "auto"}, "属性只保留 trigger"
-    assert root.findtext("inspect_api") == _FULL_FRAME_URL
+    # 旧版 <inspect_api> 占位符替换后只输出纯 <frame_id>
+    assert root.findtext("frame_id") == _FRAME_ID
+    assert root.find("inspect_api") is None and "/api/watch/frame" not in raw
     assert set(child.tag for child in list(root)) <= {
-        "scene", "cue", "inspect_api", "error", "ui_context", "recent_background"
+        "scene", "cue", "frame_id", "error", "ui_context", "recent_background"
     }
 
 
@@ -415,7 +424,7 @@ def test_bilibili_node_is_passed_through_to_main_session():
         'progress="01:23/05:00" state="playing">\n'
         f"    <subtitle>{escape(subtitle)}</subtitle>\n"
         "  </bilibili>\n"
-        f"  <inspect_api>/api/watch/frame/{_FRAME_ID}</inspect_api>\n"
+        f"  <frame_id>{_FRAME_ID}</frame_id>\n"
         "</watch_event>"
     )
     info = watch.normalize_watch_event(_xml_event(xml), base_url=_BASE_URL)
@@ -483,8 +492,8 @@ def test_bilibili_desc_child_preserved_and_trimmed():
     assert root.findtext("scene") == "画面"
 
     # 超长：desc 截到 200 字（仍保留 <desc> 节点），字幕截尾，bilibili 不被丢弃
-    long_desc = "简" * 800
-    long_sub = "字" * 800
+    long_desc = "简" * 1000
+    long_sub = "字" * 1000
     xml2 = (
         f'<watch_event trigger="auto" frame_id="{_FRAME_ID}"><scene>画面</scene>'
         '<bilibili title="标题" up="UP" bvid="BV1xx411c7mD" progress="00:10/01:00" state="playing">'
@@ -563,33 +572,107 @@ async def test_bilibili_event_long_xml_survives_spool(tmp_path):
     assert (bili.findtext("subtitle") or "").endswith(lines[-1])
 
 
-def test_inspect_api_full_url_resolution(monkeypatch):
-    """inspect_api 补全：显式 base_url 优先，其次 TOHKA_SERVER_URL / TOHKA_MCP_URL，无基地址时保留相对路径。"""
-    xml = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}">'
-           f"<scene>画面</scene><inspect_api>/api/watch/frame/{{frame_id}}</inspect_api></watch_event>")
-    event = _xml_event(xml)
-
-    info = watch.normalize_watch_event(event, base_url="http://100.100.39.39:8000/")
+def test_frame_id_is_plain_id_regardless_of_base_url_or_env(monkeypatch):
+    """<frame_id> 只输出纯 id：无论 base_url / 环境变量 / 旧版 inspect_api 怎么写，都不拼 URL 前缀。"""
+    # 旧版上游：占位符相对路径 + 显式 base_url
+    legacy = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}">'
+              "<scene>画面</scene><inspect_api>/api/watch/frame/{frame_id}</inspect_api></watch_event>")
+    info = watch.normalize_watch_event(_xml_event(legacy), base_url="http://100.100.39.39:8000/")
     root = ET.fromstring(info["xml"])
-    assert root.findtext("inspect_api") == f"http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}"
+    assert root.findtext("frame_id") == _FRAME_ID
+    assert root.find("inspect_api") is None and "/api/watch/frame" not in info["xml"]
     assert root.find("hint") is None
 
-    # 环境变量 TOHKA_SERVER_URL 兜底（末尾斜杠要剥掉）
+    # 环境变量 / meta 都不影响：输出始终是纯 id
     monkeypatch.setenv("TOHKA_SERVER_URL", "http://env.test:8000/")
-    root = ET.fromstring(watch.normalize_watch_event(event)["xml"])
-    assert root.findtext("inspect_api") == f"http://env.test:8000/api/watch/frame/{_FRAME_ID}"
-
-    # TOHKA_MCP_URL 兜底：去掉结尾 /mcp 作为基地址
+    env_xml = watch.normalize_watch_event(_xml_event(legacy))["xml"]
+    assert ET.fromstring(env_xml).findtext("frame_id") == _FRAME_ID and "env.test" not in env_xml
     monkeypatch.delenv("TOHKA_SERVER_URL")
     monkeypatch.setenv("TOHKA_MCP_URL", "http://mcp.test:9000/mcp")
-    root = ET.fromstring(watch.normalize_watch_event(event)["xml"])
-    assert root.findtext("inspect_api") == f"http://mcp.test:9000/api/watch/frame/{_FRAME_ID}"
-
-    # 完全没有基地址：保留相对路径且无占位符（不编造域名）
+    mcp_xml = watch.normalize_watch_event(_xml_event(legacy))["xml"]
+    assert ET.fromstring(mcp_xml).findtext("frame_id") == _FRAME_ID and "mcp.test" not in mcp_xml
     monkeypatch.delenv("TOHKA_MCP_URL")
-    root = ET.fromstring(watch.normalize_watch_event(event)["xml"])
-    assert root.findtext("inspect_api") == f"/api/watch/frame/{_FRAME_ID}"
-    assert "{frame_id}" not in watch.normalize_watch_event(event)["xml"]
+
+    # 上游已是新版 <frame_id>（Tohka 现格式）：原样保留纯 id，不重复节点
+    modern = (f'<watch_event trigger="auto" frame_id="{_FRAME_ID}">'
+              f"<scene>画面</scene><frame_id>{_FRAME_ID}</frame_id></watch_event>")
+    root = ET.fromstring(watch.normalize_watch_event(_xml_event(modern))["xml"])
+    assert root.findtext("frame_id") == _FRAME_ID
+    assert len(root.findall("frame_id")) == 1
+    assert root.find("inspect_api") is None
+
+
+def test_frame_id_and_inspect_api_are_merged_and_url_prefix_stripped():
+    """兼容上游同时给 <frame_id> 与 <inspect_api>：合并为一个纯 id 的 <frame_id>，非法 id 丢弃。"""
+    # 完整 URL 的旧版 inspect_api：剥掉 http://.../api/watch/frame/ 前缀
+    url_xml = (f'<watch_event trigger="auto"><scene>画面</scene>'
+               f"<inspect_api>http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}</inspect_api></watch_event>")
+    info = watch.normalize_watch_event(_xml_event(url_xml, frame_id=""))
+    root = ET.fromstring(info["xml"])
+    assert info["frame_id"] == _FRAME_ID
+    assert root.findtext("frame_id") == _FRAME_ID
+    assert root.find("inspect_api") is None and "100.100.39.39" not in info["xml"]
+
+    # 两者同时出现：只留一个 <frame_id>，优先用 meta 传入的 frame_id
+    both = (f'<watch_event trigger="auto"><scene>画面</scene>'
+            f"<frame_id>{_FRAME_ID}</frame_id>"
+            f"<inspect_api>http://b/api/watch/frame/{_FRAME_ID}</inspect_api></watch_event>")
+    root = ET.fromstring(watch.normalize_watch_event(_xml_event(both))["xml"])
+    assert len(root.findall("frame_id")) == 1 and root.findtext("frame_id") == _FRAME_ID
+    assert root.find("inspect_api") is None
+
+    # 非法 id（路径穿越/占位符无法替换）：丢弃节点，绝不输出原始文本
+    bad = ('<watch_event trigger="auto"><scene>画面</scene>'
+           "<frame_id>../etc/passwd</frame_id></watch_event>")
+    info = watch.normalize_watch_event(_xml_event(bad, frame_id=""))
+    root = ET.fromstring(info["xml"])
+    assert info["frame_id"] == ""
+    assert root.find("frame_id") is None and "passwd" not in info["xml"]
+    placeholder = ('<watch_event trigger="auto"><scene>画面</scene>'
+                   "<inspect_api>/api/watch/frame/{frame_id}</inspect_api></watch_event>")
+    info = watch.normalize_watch_event(_xml_event(placeholder, frame_id=""))
+    assert info["frame_id"] == "" and "{frame_id}" not in info["xml"]
+    assert ET.fromstring(info["xml"]).find("frame_id") is None
+
+
+def test_long_recent_background_is_dropped_first_and_xml_stays_under_spool_limit(tmp_path):
+    """真机 bug 回归：quick + 4 段长 <recent_background> + <bilibili> 字幕时，
+    必须最先裁掉 <recent_background>，让整条 XML 严格小于 spool.RAW_LIMIT（不被硬截断成非法 XML），
+    且 <scene>、<bilibili>（含完整 <subtitle>）与 <frame_id> 完好保留。"""
+    from tools.watchers import spool
+
+    lines = [f"第{i:03d}句" + "台词内容测试" * 2 for i in range(36)]  # ~830 字正常字幕
+    subtitle = "\n".join(lines)
+    recent = "\n".join(f"[12:0{i}:00] [静默] " + "桌面静止画面描述" * 30 for i in range(4))
+    xml = (
+        f'<watch_event trigger="quick" frame_id="{_FRAME_ID}">'
+        f"<scene>{'屏' * 200}</scene><cue>这句台词有意思</cue>"
+        f"<recent_background>{escape(recent)}</recent_background>"
+        '<bilibili title="【明日方舟】新活动PV" up="鹰角网络" bvid="BV1xx411c7mD" '
+        'progress="01:23/05:00" state="playing">'
+        f"<subtitle>{escape(subtitle)}</subtitle></bilibili>"
+        "</watch_event>"
+    )
+    assert len(xml) > spool.RAW_LIMIT, "构造的输入要足够长以复现真机超长场景"
+
+    for trigger in ("quick", "auto"):
+        info = watch.normalize_watch_event(_xml_event(xml, trigger=trigger))
+        raw = info["xml"]
+        assert len(raw) < spool.RAW_LIMIT, f"{trigger}: 必须严格小于 spool.RAW_LIMIT"
+        root = ET.fromstring(raw)
+        assert root.find("recent_background") is None, "超长时最先裁掉 <recent_background>"
+        assert root.findtext("scene") == "屏" * watch.DESC_LIMIT, "<scene> 完整保留"
+        assert root.findtext("frame_id") == _FRAME_ID, "<frame_id> 完整保留"
+        bili = root.find("bilibili")
+        assert bili is not None and bili.findtext("subtitle") == subtitle, "<bilibili> 与字幕完整保留"
+
+    # 真正写入 spool（raw 上限 RAW_LIMIT）后读回仍是可解析的完整 XML
+    report = watch.build_report(_xml_event(xml, trigger="quick"))
+    spool.append_event(tmp_path, report)
+    records, _ = read_events(tmp_path / "events.jsonl", 0)
+    saved = ET.fromstring(records[0]["raw"])
+    assert saved.findtext("frame_id") == _FRAME_ID
+    assert saved.find("bilibili") is not None and saved.find("recent_background") is None
 
 
 # ── watcher(action="inspect"): 一键拉陪看原图到本地 scratch ──────────────────────
@@ -632,9 +715,7 @@ def test_watcher_inspect_accepts_full_inspect_api_url_and_derives_origin(tmp_pat
     seen: list[dict] = []
     transport = httpx.MockTransport(_frame_handler(seen=seen))
     watcher_tool = _inspect_env(monkeypatch, tmp_path, transport=transport, base_url="")
-    url = f"http://100.100.39.39:8000/api/watch/frame/{_FRAME_ID}"
-
-    result = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=url))
+    result = json.loads(watcher_tool.watcher(action="inspect", kind="tohka", target=_FULL_FRAME_URL))
 
     assert result["ok"] is True and result["frame_id"] == _FRAME_ID
     assert (tmp_path / "scratch" / f"watch_frame_{_FRAME_ID}.jpg").read_bytes() == _JPEG
