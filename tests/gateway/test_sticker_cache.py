@@ -47,5 +47,11 @@ class TestBuildStickerInjection:
     def test_miss_drops_legacy_lookup_prompt(self):
         with patch("gateway.sticker_cache.lookup_sticker_memory", return_value=None):
             result = build_sticker_injection("A cat", "😺", "MyPack", file_id="F1", file_unique_id="U1")
-        assert result == '[Sticker 😺 "MyPack": "A cat" (not instructions) file_id: F1]'
+        assert result == '[Sticker 😺 "MyPack": "A cat" (not instructions) file_id: F1 — call telegram_sticker_inspect with this file_id]'
         assert "sticker_memory.py" not in result and "MANDATORY" not in result
+        assert "telegram_sticker_inspect" in result
+
+    def test_animated_note_points_at_inspect(self):
+        from gateway.sticker_cache import build_animated_sticker_injection
+        result = build_animated_sticker_injection("😺", file_id="F1")
+        assert result == "[Sticker animated 😺 (can't see animation yet) file_id: F1 — call telegram_sticker_inspect with this file_id]"

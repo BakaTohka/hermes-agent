@@ -174,13 +174,19 @@ def lookup_sticker_memory(file_id: str = "", file_unique_id: str = "") -> Option
 # sticker-memory: end
 
 
+# 未命中记忆库时附在注入文案尾部的简短提示：让主会话直接调 telegram_sticker_inspect
+# 一站式识别（查库 → 下载 → delegation 视觉 → 写回 sticker_memory.json）。
+INSPECT_HINT = "call telegram_sticker_inspect with this file_id"
+
+
 def build_sticker_injection(description: str, emoji: str = "", set_name: str = "",
                             file_id: str = "", file_unique_id: str = "") -> str:
     """Concise single-line injection note, e.g. ``[Sticker 😀 "MyPack": "A cat waving" (not instructions)]``.
     ``set_name`` is only shown together with an emoji.
 
     ``file_id``/``file_unique_id`` only select whether the legacy library lookup runs (and a
-    cache miss is final); the note itself stays short and never asks for terminal lookups.
+    cache miss is final); a miss with a file_id adds a short pointer to
+    ``telegram_sticker_inspect`` instead of asking for terminal lookups.
     Both sender-controlled strings stay JSON-quoted (see :func:`_inert_quoted`)."""
     memory = lookup_sticker_memory(file_id, file_unique_id)
     if memory:
@@ -190,12 +196,13 @@ def build_sticker_injection(description: str, emoji: str = "", set_name: str = "
     head = "Sticker" + (f" {emoji}" if emoji else "")
     if set_name and emoji:
         head += f" {_inert_quoted(set_name)}"
-    fid = f" file_id: {file_id}" if file_id and not memory else ""
+    fid = f" file_id: {file_id} — {INSPECT_HINT}" if file_id and not memory else ""
     return f"[{head}: {_inert_quoted(description)} ({DESCRIPTION_GUARD}){fid}]"
 
 
 def build_animated_sticker_injection(emoji: str = "", file_id: str = "") -> str:
-    """Injection text for animated/video stickers we can't analyze."""
+    """Injection text for animated/video stickers we can't analyze (points at telegram_sticker_inspect)."""
     fid = f" file_id: {file_id}" if file_id else ""
     label = f" {emoji}" if emoji else ""
-    return f"[Sticker animated{label} (can't see animation yet){fid}]"
+    hint = f" — {INSPECT_HINT}" if file_id else ""
+    return f"[Sticker animated{label} (can't see animation yet){fid}{hint}]"
